@@ -33,7 +33,7 @@ _SUPPORTED_TPU_FAMILIES = frozenset({"v4", "v5e", "v6e"})
 # Deployment-specific, so read from the environment rather than baked in.
 #   TPU_HELPER_PROJECT    GCP project holding the TPUs, quota and buckets
 #   TPU_HELPER_USER       key in TPU_USERS to resolve launches against
-#   TPU_HELPER_USERS_FILE JSON file registering users (see register_users_from_file)
+#   TPU_HELPER_USERS_FILE JSON file registering users
 DEFAULT_PROJECT = os.environ.get("TPU_HELPER_PROJECT", "")
 DEFAULT_TPU_USER = os.environ.get("TPU_HELPER_USER", "")
 

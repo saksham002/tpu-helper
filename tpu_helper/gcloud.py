@@ -22,12 +22,18 @@ def _apply_ssh_user(tpu_name: str) -> str:
     return f"{user}@{tpu_name}" if user else tpu_name
 
 
+# gcloud ssh retries internally and will sit on an unreachable or deleted pod
+# indefinitely, which silently wedges a launcher. Every call gets a ceiling.
+DEFAULT_GCLOUD_TIMEOUT_SECONDS = 900
+
+
 def run_gcloud(
     args: list[str],
     *,
     project: str = DEFAULT_PROJECT,
     check: bool = True,
     capture_output: bool = True,
+    timeout: float | None = DEFAULT_GCLOUD_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a gcloud command.
 
@@ -47,6 +53,7 @@ def run_gcloud(
         cmd,
         check=check,
         capture_output=capture_output,
+        timeout=timeout,
         text=True,
     )
 
@@ -240,6 +247,25 @@ def delete_tpu_vm(name: str, zone: str, project: str = DEFAULT_PROJECT) -> subpr
     )
 
 
+def get_tpu_state_and_health(tpu_name: str, zone: str, project: str) -> tuple[str | None, str | None]:
+    """Return ``(state, health)`` for a TPU, or ``(None, None)`` if it does not exist."""
+    result = run_gcloud(
+        [
+            "compute", "tpus", "tpu-vm", "describe", tpu_name,
+            "--zone", zone, "--format=value(state,health)",
+        ],
+        project=project,
+        check=False,
+        timeout=180,
+    )
+    if result.returncode != 0:
+        return None, None
+    parts = result.stdout.strip().split()
+    state = parts[0] if parts else None
+    health = parts[1] if len(parts) > 1 else None
+    return state, health
+
+
 def ssh_command(
     tpu_name: str,
     zone: str,
@@ -248,6 +274,7 @@ def ssh_command(
     project: str = DEFAULT_PROJECT,
     worker: str = "all",
     check: bool = True,
+    timeout: float | None = DEFAULT_GCLOUD_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a command on a TPU via SSH.
 
@@ -276,6 +303,7 @@ def ssh_command(
         ],
         project=project,
         check=check,
+        timeout=timeout,
     )
 
 

@@ -25,6 +25,7 @@ from tpu_helper.gcloud import delete_queued_resource
 from tpu_helper.gcloud import delete_tpu_vm
 from tpu_helper.gcloud import describe_queued_resource
 from tpu_helper.gcloud import get_tpu_state
+from tpu_helper.gcloud import get_tpu_state_and_health
 from tpu_helper.gcloud import list_queued_resources
 from tpu_helper.gcloud import list_tpus
 from tpu_helper.gcloud import ssh_command
@@ -94,26 +95,21 @@ def is_tpu_available(tpu_name: str, zone: str, project: str, *, ssh_user: str | 
 
 
 def _is_tpu_usable(tpu_name: str, config: TPUConfigWithType) -> bool:
-    """Whether a pod is READY and every worker answers ssh.
+    """Whether a pod is ready to be handed a job.
 
-    A pod can report READY while some workers are still unreachable; declaring such a pod
-    the race winner produces a job that fails during setup.
+    State and health from the API only. An ssh probe was tried and removed: it is what a
+    launcher hangs on when a pod is deleted underneath it, and READY/HEALTHY is already
+    the condition that matters.
     """
-    if get_tpu_state(tpu_name, config.zone, config.project) != "READY":
+    state, health = get_tpu_state_and_health(tpu_name, config.zone, config.project)
+    if state != "READY":
+        logger.debug("TPU %s in %s is %s, not READY", tpu_name, config.zone, state)
         return False
-    try:
-        result = ssh_command(
-            tpu_name,
-            config.zone,
-            "true",
-            project=config.project,
-            worker="all",
-            check=False,
-        )
-    except Exception as e:
-        logger.debug("Usability probe failed for %s in %s: %s", tpu_name, config.zone, e)
+    # A fresh pod reports empty health briefly; only an explicitly unhealthy one is rejected.
+    if health and health != "HEALTHY":
+        logger.info("TPU %s in %s is READY but %s", tpu_name, config.zone, health)
         return False
-    return result.returncode == 0
+    return True
 
 
 def running_process_owners(tpu_name: str, config: TPUConfigWithType) -> set[str] | None:
@@ -130,6 +126,7 @@ def running_process_owners(tpu_name: str, config: TPUConfigWithType) -> set[str]
             project=config.project,
             worker="all",
             check=False,
+            timeout=180,
         )
     except Exception as e:
         logger.warning("Could not read process owners on %s: %s", tpu_name, e)
@@ -157,6 +154,7 @@ def reclaim_tpu(tpu_name: str, config: TPUConfigWithType) -> None:
         project=config.project,
         worker="all",
         check=False,
+        timeout=300,
     )
 
 
@@ -198,6 +196,11 @@ def find_available_tpu(
             continue
         if is_spot:
             config = dataclasses.replace(config, is_spot=True)
+        # Same bar as the race: a pod that is not READY/HEALTHY is adopted only to fail
+        # later during sync. Asset Inventory's state lags, so this re-checks it live.
+        if not _is_tpu_usable(pod.name, config):
+            logger.info("Skipping %s in %s: not READY/HEALTHY", pod.name, config.zone)
+            continue
         if is_tpu_available(pod.name, config.zone, project, ssh_user=config.ssh_user):
             logger.info("Reusing available TPU %s in %s", pod.name, config.zone)
             return TPUAllocation(name=pod.name, config=config)
@@ -433,23 +436,26 @@ def race_spot_tpu(
         executor.submit(_prepare_candidate, name, config, cancel): (name, config)
         for name, config in candidates.values()
     }
+    # Everything below is tracked by zone. Candidates share a name whenever their zones were
+    # all empty, so a name-keyed set or dict silently collapses four candidates into one and
+    # the loop only ever probes whichever survived.
     dropped: set[str] = set()
     deadline = time.time() + timeout
     try:
         while time.time() < deadline:
-            for future, (name, config) in futures.items():
-                if not future.done() or name in dropped:
+            for future, (_, config) in futures.items():
+                if not future.done() or config.zone in dropped:
                     continue
                 error = future.exception()
                 if error is not None and classify_create_failure(str(error)) == "quota":
                     logger.info("Dropping %s: zone is quota-capped, retrying will not clear it", config.zone)
-                    dropped.add(name)
+                    dropped.add(config.zone)
 
-            live = {name: config for name, config in candidates.values() if name not in dropped}
+            live = [(name, config) for zone, (name, config) in candidates.items() if zone not in dropped]
             if not live:
                 raise RuntimeError(f"Every zone is quota-capped for {tpu_type}")
 
-            for name, config in live.items():
+            for name, config in live:
                 if _is_tpu_usable(name, config):
                     cancel.set()
                     executor.shutdown(wait=False, cancel_futures=True)

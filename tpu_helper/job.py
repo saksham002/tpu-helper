@@ -62,18 +62,24 @@ class JobRunner:
         self._local_session_name = f"tpu-{tpu_name}"
 
     def _build_job_preamble(self) -> str:
-        """Build TPU job environment setup shared by all workers."""
+        """Build TPU job environment setup shared by all workers.
+
+        A pod without a Filestore has no shared uv root, so the environment lives in each
+        worker's own home. Interpolating nfs_mount_path unguarded renders the literal
+        string "None" into the activate path and the job dies at start.
+        """
         nfs = self.nfs_mount_path
         user = self.nfs_user
-        return (
+        uv_root = f"{nfs}/{user}/uv" if nfs else "$HOME/uv"
+        preamble = (
             'source ~/.bashrc && '
-            f"source {nfs}/{user}/uv/vla/bin/activate && "
-            f'export PATH="{nfs}/{user}/uv/bin:$PATH" && '
-            f'export UV_PROJECT_ENVIRONMENT="{nfs}/{user}/uv/vla" && '
+            f"source {uv_root}/vla/bin/activate && "
+            f'export PATH="{uv_root}/bin:$PATH" && '
+            f'export UV_PROJECT_ENVIRONMENT="{uv_root}/vla" && '
             "sudo mkdir -p /tmp/tpu_logs && "
             "sudo chmod -R 777 /tmp/tpu_logs && "
-            # Copy PaliGemma 2B checkpoint from NFS to local cache if missing
-            "fi && "
+        )
+        return preamble + (
             "export PLATFORM=tpu"
         )
 
