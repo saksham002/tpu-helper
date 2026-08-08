@@ -14,10 +14,11 @@ run_on_tpu.py --tpu-type v5e-64 --spot --command "python train.py ..."
    │
    ├─ reuse    an idle pod you own, in any zone            (Cloud Asset Inventory)
    ├─ reclaim  a busy pod you own running stale processes  (never one running your work)
-   └─ race     one queued resource per eligible zone, keep the first that is
-               READY *and* answers ssh on every worker, delete the losers
+   └─ race     one queued resource per eligible zone, keep the first READY and
+               HEALTHY pod, delete the losers
    │
    ├─ localize GCS paths for the region the pod landed in
+   ├─ adjust   flags the pod's shape constrains, such as the FSDP mesh axis
    ├─ set up   NFS mount, or per-worker local-disk environment
    ├─ sync     code (one worker on NFS, all workers without)
    └─ run      with an RSS guard, preemption retry, and a completion marker
@@ -57,7 +58,7 @@ and the next launch picks it up with no code change.
 
 | Discovered | Source |
 | ---------- | ------ |
-| candidate zones | Cloud Quotas API, filtered to zones with an explicit override or a live TPU |
+| candidate zones | Cloud Quotas, kept only where a zone has an explicit per-zone override or currently holds a TPU |
 | where a pod is | Cloud Asset Inventory — one call covers every location |
 | accelerator, runtime | `gcloud compute tpus tpu-vm describe` |
 | NFS server and mount | Filestore instances in the pod's **region**, disambiguated against a live pod's mount table |
@@ -127,6 +128,16 @@ The same shape appears in `is_tpu_available`: an ssh that fails produces empty s
 which would read as "no python running" and mark an unreachable pod as idle. Both are
 checked explicitly.
 
+**Every gcloud call is bounded.** `gcloud ssh` retries internally and will sit on an
+unreachable or already-deleted pod indefinitely. Without a ceiling a launcher wedges with
+no output and no error — observed at eleven minutes before the timeout existed.
+
+**Readiness is state, not reachability.** `_is_tpu_usable` reads state and health from the
+API and stops there. An ssh probe was tried and removed: it is precisely what hangs when a
+pod is deleted underneath the launcher, and READY/HEALTHY is the condition that matters.
+The reuse path applies the same bar, having previously used a weaker one and adopted pods
+that failed later during sync.
+
 **NFS is region-scoped, not zone-scoped.** A region can hold several Filestore instances
 and a pod may mount one from a neighbouring zone. Matching on zone picks the wrong share;
 the pod boots and fails much later. Ties are broken by reading a live pod's mount table,
@@ -137,7 +148,20 @@ never served capacity. Racing all of them creates queued resources that wait for
 zone qualifies only if it has an explicit quota override or currently holds a TPU.
 
 **Race candidates are keyed by zone.** TPU names are per-zone, so every empty zone yields
-the same next-free name; keying by name silently collapses the race to one candidate.
+the same next-free name; keying by name silently collapses the race to one candidate. This
+bug existed twice — once when building the candidate set, once in the poll loop — and the
+second copy meant a pod that came up READY was never examined. Names take the highest
+existing index plus one, so a deleted pod's number is never reused.
+
+**A pod's shape constrains its flags.** The physical mesh is `[4, hosts, 1]`, four chips
+per host, and an FSDP axis is only assignable if it is a product of a subset of those
+sizes. A config written for a sixteen-host v5e fails on a v6e-32 with `Failed to find
+assignment for logical_axis_index 1 of size 16`. The host count is always an axis, so it
+is used when the command does not pin the value.
+
+**apt is masked, not stopped.** `unattended-upgrades` holds the dpkg lock on a fresh VM,
+and its timers restart it between a kill and an install — which surfaces as `apt` exit 100
+several minutes into setup. The services are masked and the lock files cleared first.
 
 **Two create failures mean opposite things.** `code 8` ("no more capacity") is a stockout —
 the queued resource waits and the zone stays in. `code 429` ("quota exceeded") is a
@@ -194,5 +218,10 @@ scripts/
 
 ## Status
 
-Extracted from a working setup; the allocation, discovery and storage paths have been
-exercised against live GCP. The local-disk (no-NFS) path is newer and less travelled.
+Exercised against live GCP: allocation (reuse, reclaim and a race across four zones),
+discovery, storage localization, and the local-disk path through to a training job
+stepping on a v6e in us-east1. Most of the design notes above record a failure seen on a
+real launch rather than one reasoned about in advance.
+
+Less travelled: reserved (non-spot) launches, and cross-continent read redirection, which
+refuses rather than copying and so has only been observed refusing.
