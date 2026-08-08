@@ -48,7 +48,7 @@ class TPUAllocation:
 def _get_short_name(full_name: str) -> str:
     """Extract short name from a full resource path.
 
-    "projects/cmu-aidm-v2/locations/us-central1-b/nodes/v6e-0" -> "v6e-0"
+    "projects/<project>/locations/<zone>/nodes/v6e-0" -> "v6e-0"
     """
     return full_name.rsplit("/", 1)[-1]
 

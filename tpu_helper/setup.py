@@ -21,9 +21,6 @@ def setup_tpu(tpu_name: str, config: TPUConfigWithType) -> None:
     else:
         install_host_packages(tpu_name, config)
     fix_tpu_logs_permissions(tpu_name, config.zone, config.project)
-    if config.uses_nfs:
-        # Only meaningful for a shared cache; per-worker homes are already owned.
-        fix_val_cache_permissions(tpu_name, config.zone, config.project, config.nfs_mount_path)
     logger.info("TPU %s setup complete", tpu_name)
 
 
@@ -99,29 +96,7 @@ def fix_tpu_logs_permissions(tpu_name: str, zone: str, project: str) -> None:
     )
 
 
-def fix_val_cache_permissions(tpu_name: str, zone: str, project: str, nfs_mount_path: str) -> None:
-    """Fix permissions on validation episode cache directories.
-
-    These directories may end up root-owned after sudo rm cleanup, preventing
-    the training script from writing new cache files.
-
-    Args:
-        tpu_name: TPU VM name
-        zone: GCP zone
-        project: GCP project ID
-        nfs_mount_path: NFS mount path (e.g. /nfs/aidm_nfs)
-    """
-    logger.info("Fixing val episode cache permissions on %s", tpu_name)
-    ssh_command(
-        tpu_name,
-        zone,
-        f"sudo chmod -R 777 {nfs_mount_path}/saksham3/robocoin/val_episodes_cache* 2>/dev/null || true",
-        project=project,
-        worker="all",
-    )
-
-
-def verify_setup(tpu_name: str, config: TPUConfigWithType, nfs_user: str = "saksham3") -> bool:
+def verify_setup(tpu_name: str, config: TPUConfigWithType, nfs_user: str = "") -> bool:
     """Verify that TPU setup is complete.
 
     Checks that NFS is mounted and the shared TPU environment is available.

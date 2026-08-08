@@ -8,17 +8,17 @@ import subprocess
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PROJECT = "cmu-aidm-v2"
+DEFAULT_PROJECT = os.environ.get("TPU_HELPER_PROJECT", "")
 
 
 def _apply_ssh_user(tpu_name: str) -> str:
-    """Prefix `<user>@` to tpu_name when OPENPI_TPU_SSH_USER is set.
+    """Prefix `<user>@` to tpu_name when TPU_HELPER_SSH_USER is set.
 
     Lets you launch from a machine whose local Linux user differs from the
     user the TPU NFS dir is owned by (e.g. lab-PC `huzheyuan` -> NFS owned by
     `jeffyu`). Requires OS Login on the GCP project to allow that mapping.
     """
-    user = os.environ.get("OPENPI_TPU_SSH_USER")
+    user = os.environ.get("TPU_HELPER_SSH_USER")
     return f"{user}@{tpu_name}" if user else tpu_name
 
 

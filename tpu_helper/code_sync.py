@@ -148,7 +148,8 @@ def install_deps(
     zone: str,
     remote_dir: str,
     project: str,
-    nfs_mount_path: str | None = "/nfs/aidm_nfs",
+    nfs_mount_path: str | None = None,
+    nfs_user: str = "",
 ) -> None:
     """Install Python dependencies on TPU using uv.
 
@@ -161,7 +162,7 @@ def install_deps(
     """
     logger.info("Installing dependencies on TPU %s", tpu_name)
     if nfs_mount_path:
-        uv_root = f"{nfs_mount_path}/saksham3/uv"
+        uv_root = f"{nfs_mount_path}/{nfs_user}/uv" if nfs_user else f"{nfs_mount_path}/uv"
         worker = "0"
     else:
         # No shared filesystem: every worker builds its own environment in its own home,
@@ -204,22 +205,23 @@ def install_uv(tpu_name: str, zone: str, project: str) -> None:
     )
 
 
-def stage_paligemma_weights(tpu_name: str, zone: str, project: str, source_uri: str) -> None:
-    """Put pt_224.npz in each worker's own cache.
+def stage_file(tpu_name: str, zone: str, project: str, spec: str) -> None:
+    """Copy one ``gs://uri=~/destination`` asset into every worker's own filesystem.
 
-    PaliGemmaWeightLoader fetches from a Google-owned bucket that denies anonymous reads,
-    and neither a symlink nor an NFS OPENPI_DATA_HOME works: download.py resolves the
-    symlink then calls relative_to(cache_dir), and get_cache_dir() chmods the cache root
-    on every startup, which fails under per-worker uids. A real file each worker owns is
-    what works.
+    Without shared storage each worker needs its own copy of any large read-only asset.
+    A real file the worker owns is also the only reliable form: symlinks out to shared
+    storage break callers that resolve paths, and a shared cache root fails to chmod when
+    uid mappings differ per worker.
     """
-    cache = "~/.cache/openpi/vertex-model-garden-paligemma-us/paligemma"
-    logger.info("Staging PaliGemma weights on every worker of %s", tpu_name)
+    uri, separator, destination = spec.partition("=")
+    if not separator or not uri.startswith("gs://") or not destination:
+        raise ValueError(f"Expected 'gs://uri=~/destination', got {spec!r}")
+    logger.info("Staging %s to %s on every worker of %s", uri, destination, tpu_name)
     ssh_command(
         tpu_name,
         zone,
-        f"mkdir -p {cache} && "
-        f"test -s {cache}/pt_224.npz || gcloud storage cp {source_uri} {cache}/pt_224.npz",
+        f'mkdir -p "$(dirname {destination})" && test -s {destination} || '
+        f"gcloud storage cp {uri} {destination}",
         project=project,
         worker="all",
     )

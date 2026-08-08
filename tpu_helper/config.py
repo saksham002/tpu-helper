@@ -22,15 +22,20 @@ Resolution has two entry points, matching the two ways a pod comes to exist:
 
 from collections.abc import Mapping
 import dataclasses
+import json
+import os
 
 from tpu_helper import discovery
 from tpu_helper import quota
 
 _SUPPORTED_TPU_FAMILIES = frozenset({"v4", "v5e", "v6e"})
 
-# Single-user repo: existing call sites pass only a TPU type, so resolution needs a default.
-DEFAULT_TPU_USER = "saksham"
-DEFAULT_PROJECT = "cmu-aidm-v2"
+# Deployment-specific, so read from the environment rather than baked in.
+#   TPU_HELPER_PROJECT    GCP project holding the TPUs, quota and buckets
+#   TPU_HELPER_USER       key in TPU_USERS to resolve launches against
+#   TPU_HELPER_USERS_FILE JSON file registering users (see register_users_from_file)
+DEFAULT_PROJECT = os.environ.get("TPU_HELPER_PROJECT", "")
+DEFAULT_TPU_USER = os.environ.get("TPU_HELPER_USER", "")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -117,18 +122,45 @@ TPU_FAMILY_SPECS: dict[str, TPUFamilySpec] = {
 }
 
 
-TPU_USERS: dict[str, TPUUserConfig] = {
-    "saksham": TPUUserConfig(
-        resource_owner="saksham",
-        nfs_directory="saksham3",
-        remote_home="/home/saksham3",
-        # Regions absent here resolve to their canonical name and are created on demand.
-        gcs_buckets_by_region={
-            "europe-west4": "saksham-euw4",
-            "us-central2": "saksham-usc2",
-        },
-    ),
-}
+# Populated by register_user / register_users_from_file. Deliberately empty: a user maps
+# resource names, home directories and buckets onto one deployment, none of which this
+# package can guess.
+TPU_USERS: dict[str, TPUUserConfig] = {}
+
+
+def register_user(
+    key: str,
+    *,
+    resource_owner: str,
+    remote_home: str,
+    nfs_directory: str = "",
+    gcs_buckets_by_region: Mapping[str, str] | None = None,
+    ssh_user: str | None = None,
+) -> None:
+    """Register a TPU user.
+
+    Regions absent from ``gcs_buckets_by_region`` resolve to ``<resource_owner>-<region
+    abbreviation>`` and are created on demand, so only non-conforming names need listing.
+    """
+    TPU_USERS[key] = TPUUserConfig(
+        resource_owner=resource_owner,
+        nfs_directory=nfs_directory or resource_owner,
+        remote_home=remote_home,
+        gcs_buckets_by_region=dict(gcs_buckets_by_region or {}),
+        ssh_user=ssh_user,
+    )
+
+
+def register_users_from_file(path: str | os.PathLike[str]) -> None:
+    """Load users from a JSON object of ``{key: {resource_owner, remote_home, ...}}``."""
+    with open(path) as handle:
+        for key, spec in json.load(handle).items():
+            register_user(key, **spec)
+
+
+_users_file = os.environ.get("TPU_HELPER_USERS_FILE")
+if _users_file:
+    register_users_from_file(_users_file)
 
 
 def _parse_tpu_type(tpu_type: str) -> tuple[str, int]:
@@ -181,6 +213,11 @@ def canonical_bucket_for_region(region: str, *, resource_owner: str) -> str:
 
 def get_tpu_user(user: str) -> TPUUserConfig:
     """Return a registered TPU user configuration."""
+    if not TPU_USERS:
+        raise ValueError(
+            "No TPU users registered. Call register_user(...), or point TPU_HELPER_USERS_FILE "
+            "at a JSON file of {key: {resource_owner, remote_home, ...}}."
+        )
     try:
         return TPU_USERS[user]
     except KeyError:

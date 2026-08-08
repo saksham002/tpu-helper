@@ -35,8 +35,8 @@ class JobRunner:
         working_dir: str,
         notifier: SlackNotifier | None = None,
         num_workers: int = 1,
-        nfs_mount_path: str = "/nfs/aidm_nfs",
-        nfs_user: str = "saksham3",
+        nfs_mount_path: str | None = None,
+        nfs_user: str = "",
     ):
         """Initialize the job runner.
 
@@ -73,10 +73,6 @@ class JobRunner:
             "sudo mkdir -p /tmp/tpu_logs && "
             "sudo chmod -R 777 /tmp/tpu_logs && "
             # Copy PaliGemma 2B checkpoint from NFS to local cache if missing
-            "PALIGEMMA_CACHE=$HOME/.cache/openpi/vertex-model-garden-paligemma-us/paligemma/pt_224.npz && "
-            'if [ ! -f "$PALIGEMMA_CACHE" ]; then '
-            'mkdir -p "$(dirname "$PALIGEMMA_CACHE")" && '
-            f'cp {nfs}/{user}/gemma/2b/pt_224.npz "$PALIGEMMA_CACHE" || true; '
             "fi && "
             "export PLATFORM=tpu"
         )

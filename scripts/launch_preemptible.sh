@@ -5,7 +5,7 @@
 #SBATCH --mem=4G
 #SBATCH --gres=gpu:1
 #SBATCH --time=48:00:00
-#SBATCH --output=/home/saksham3/logs/launch_preemptible_%j.log
+#SBATCH --output=launch_preemptible_%j.log
 #
 # SLURM entry point for a spot TPU run. Everything this used to do itself — creating and
 # recreating the pod, polling for preemption, relaunching, guarding host RSS, deciding
@@ -19,7 +19,7 @@
 # Usage:
 #   sbatch scripts/launch_preemptible.sh \
 #       --tpu-type v5e-64 \
-#       --done-marker gs://saksham-euw4/markers/<run-id> \
+#       --done-marker gs://<your-bucket>/markers/<run-id> \
 #       --command "python scripts/train_value_function.py <config> --resume --batch-size=128 ..."
 
 set -u
@@ -29,8 +29,9 @@ TRAIN_COMMAND=""
 DONE_MARKER=""
 EXTRA_ARGS=()
 
-REPO_DIR="/home/saksham3/projects/AIRe/robocoin/batch_value_learning"
-VENV="/data/user_data/saksham3/vla/bin/activate"
+# Deployment-specific; export these or edit here.
+REPO_DIR="${TPU_HELPER_REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+VENV="${TPU_HELPER_VENV:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -56,8 +57,10 @@ log "spot launch: tpu_type=$TPU_TYPE"
 log "command: $TRAIN_COMMAND"
 
 cd "$REPO_DIR" || exit 1
-# shellcheck disable=SC1090
-source "$VENV"
+if [ -n "$VENV" ]; then
+    # shellcheck disable=SC1090
+    source "$VENV"
+fi
 
 ARGS=(
     --tpu-type "$TPU_TYPE"

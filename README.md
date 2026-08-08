@@ -70,24 +70,52 @@ and the next launch picks it up with no code change.
 | `host_ram_gb` | `config.TPU_FAMILY_SPECS` | The RSS ceiling is per-family and no API reports it. |
 | quota metric ID | `quota.SPOT_QUOTA_IDS` | Which metric governs a family. The limits behind it are live. |
 
-## Configure this for your project
+## Configure it
 
-These carry the values of the deployment it was extracted from. Change them before use:
+Nothing about a deployment is baked in. Three environment variables and a user registry:
 
-| What | Where |
-| ---- | ----- |
-| GCP project | `config.DEFAULT_PROJECT` |
-| users: resource-name owner, remote home, per-region buckets | `config.TPU_USERS` |
-| default user | `config.DEFAULT_TPU_USER` |
-| continents pods may run on | `quota.ALLOWED_CONTINENT_PREFIXES` |
-| project id fallbacks | `gcloud.py`, `manager.py` |
-| gemma-helper sync/install (specific to the source project) | `scripts/run_on_tpu.py` |
-| validation-cache chmod path | `setup.fix_val_cache_permissions` |
-| NFS-relative uv root (`<mount>/<user>/uv`) | `code_sync.install_deps` |
-| PaliGemma weight staging URI | `scripts/run_on_tpu.PALIGEMMA_WEIGHTS_URI` |
+```bash
+export TPU_HELPER_PROJECT=my-gcp-project
+export TPU_HELPER_USER=alice
+export TPU_HELPER_USERS_FILE=~/.config/tpu_helper/users.json
+```
 
-Bucket names follow `<resource_owner>-<region abbreviation>`, where europe-west4 becomes
-`euw4` and us-east1 becomes `use1` (`config.region_abbreviation`).
+```json
+{
+  "alice": {
+    "resource_owner": "alice",
+    "remote_home": "/home/alice",
+    "nfs_directory": "alice",
+    "gcs_buckets_by_region": {"europe-west4": "alice-euw4"}
+  }
+}
+```
+
+Or register programmatically:
+
+```python
+from tpu_helper.config import register_user
+register_user("alice", resource_owner="alice", remote_home="/home/alice")
+```
+
+`resource_owner` is what appears in pod names (`v5e-alice-spot-64-0`) and gates both reuse
+and reclamation, so it must be unique per person on a shared project. Regions absent from
+`gcs_buckets_by_region` resolve to `<resource_owner>-<region abbreviation>` and are created
+on demand, so only non-conforming bucket names need listing.
+
+Optional:
+
+| Variable | Effect |
+| -------- | ------ |
+| `TPU_HELPER_SSH_USER` | prefix `<user>@` on ssh, for a workstation whose local user differs from the pod's |
+| `TPU_HELPER_REPO_DIR` | repo the SLURM wrapper cds into; defaults to the wrapper's parent |
+| `TPU_HELPER_VENV` | virtualenv the SLURM wrapper sources; skipped if unset |
+
+Large read-only assets a job needs on a pod without shared storage are copied per worker:
+
+```bash
+--stage-files "gs://my-bucket/weights.npz=~/.cache/my_model/weights.npz"
+```
 
 ## Design notes
 
