@@ -6,6 +6,8 @@ import subprocess
 import time
 from typing import Literal
 
+from tpu_helper.gcloud import _TERMINAL_TPU_STATES
+from tpu_helper.gcloud import get_tpu_state_and_health
 from tpu_helper.gcloud import ssh_command
 from tpu_helper.manager import is_tpu_preempted
 from tpu_helper.slack import SlackNotifier
@@ -196,6 +198,23 @@ class JobRunner:
             worker="0",
             check=False,
         )
+        # An ssh that fails returns empty stdout, which would read as "stopped" and end the
+        # run. Only an answer of "stopped" from a reachable pod counts as the job ending;
+        # anything else means keep polling.
+        if result.returncode != 0 or not result.stdout.strip():
+            # Unless the pod is gone. "Assume still running" is right for a blip, but on a
+            # preempted pod every probe fails forever, so the monitor never finishes and the
+            # preemption retry it feeds never runs.
+            state, _ = get_tpu_state_and_health(self.tpu_name, self.zone, self.project)
+            if state in _TERMINAL_TPU_STATES:
+                logger.info(
+                    "Session probe on %s failed and the pod is %s; treating the job as ended", self.tpu_name, state
+                )
+                return False
+            logger.info(
+                "Session probe on %s inconclusive (rc=%s); assuming still running", self.tpu_name, result.returncode
+            )
+            return True
         return "running" in result.stdout
 
     def _get_exit_code(self) -> int | None:

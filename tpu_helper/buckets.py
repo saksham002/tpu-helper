@@ -21,6 +21,7 @@ import subprocess
 from tpu_helper.config import TPUConfigWithType
 from tpu_helper.config import canonical_bucket_for_region
 from tpu_helper.config import region_from_zone
+from tpu_helper.gcloud import run_gcloud
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,17 @@ _GCS_URI = re.compile(r"^gs://(?P<bucket>[^/]+)/?(?P<path>.*)$")
 
 
 def _run(args: list[str], *, timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+    """Run a `gcloud storage` command through the shared retry/auth layer.
+
+    GCS calls flake for the same reasons the TPU control plane does, so they get the same
+    treatment rather than a second, separate notion of what counts as a transient failure.
+    """
+    # args arrive as a full command line; run_gcloud supplies "gcloud" and --project itself.
+    assert args[0] == "gcloud", f"expected a gcloud command, got {args[0]!r}"
+    try:
+        return run_gcloud(args[1:], check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, "", f"timed out after {timeout}s")
 
 
 def split_uri(uri: str) -> tuple[str, str]:
@@ -152,6 +163,18 @@ def find_gs_uris(command: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+_STEP_IN_COMMAND = re.compile(r"--(?:[\w.-]+\.)?step[=\s]+(\d+)")
+
+
+def steps_named_in(command: str) -> set[int]:
+    """Checkpoint steps the command explicitly selects (``--step``, ``--critic.step``, ...).
+
+    Used to bound what a localize copies: a checkpoint root can hold many steps, including
+    odd-numbered preemption saves, and a launch only ever restores the ones it names.
+    """
+    return {int(m.group(1)) for m in _STEP_IN_COMMAND.finditer(command)}
+
+
 def is_train_command(command: str) -> bool:
     return any(entrypoint in command for entrypoint in TRAIN_ENTRYPOINTS)
 
@@ -172,6 +195,80 @@ def is_object(uri: str) -> bool:
         return False
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     return lines == [uri.rstrip("/")]
+
+
+def latest_checkpoint(checkpoint_root: str) -> str | None:
+    """Newest committed checkpoint directly under ``checkpoint_root``, or None.
+
+    Only committed ones count: a directory without commit_success.txt is a torn write and
+    resuming from it is worse than starting over.
+    """
+    result = _run(["gcloud", "storage", "ls", f"{checkpoint_root.rstrip('/')}/"], timeout=_GCS_TIMEOUT_SECONDS)
+    if result.returncode != 0:
+        return None
+    steps: list[int] = []
+    for line in result.stdout.splitlines():
+        tail = line.strip().rstrip("/").rsplit("/", 1)[-1]
+        if tail.isdigit():
+            steps.append(int(tail))
+    for step in sorted(steps, reverse=True):
+        candidate = f"{checkpoint_root.rstrip('/')}/{step}"
+        if is_checkpoint_dir(candidate):
+            return candidate
+    return None
+
+
+def committed_steps(checkpoint_root: str) -> list[int]:
+    """Every committed step directly under ``checkpoint_root``, ascending.
+
+    Both the commit marker and a params/ subtree are required, so a root is never reported
+    as offering a step that no restore could use.
+
+    Steps are not necessarily round: a training script that checkpoints on preemption saves
+    at whatever step SIGTERM landed on, which is why roots can carry entries like 15293
+    alongside the usual save-interval multiples.
+    """
+    result = _run(["gcloud", "storage", "ls", f"{checkpoint_root.rstrip('/')}/"], timeout=_GCS_TIMEOUT_SECONDS)
+    if result.returncode != 0:
+        return []
+    steps: list[int] = []
+    for line in result.stdout.splitlines():
+        tail = line.strip().rstrip("/").rsplit("/", 1)[-1]
+        if not tail.isdigit():
+            continue
+        step_uri = f"{checkpoint_root.rstrip('/')}/{tail}"
+        if is_checkpoint_dir(step_uri) and uri_exists(f"{step_uri}/params/"):
+            steps.append(int(tail))
+    return sorted(steps)
+
+
+def carry_checkpoints(source_root: str, destination_root: str) -> str | None:
+    """Copy the newest committed checkpoint from one region's bucket to another.
+
+    A spot run that is preempted and re-raced can land in a different region, where
+    localization points its writes at that region's bucket — an empty one. Without this
+    the run silently restarts from step 0 while its progress sits in the old bucket.
+
+    Returns the destination path copied to, or None when there was nothing to carry or the
+    destination already has newer progress.
+    """
+    if source_root.rstrip("/") == destination_root.rstrip("/"):
+        return None
+    source = latest_checkpoint(source_root)
+    if source is None:
+        logger.info("Nothing to carry from %s", source_root)
+        return None
+    step = source.rsplit("/", 1)[-1]
+
+    existing = latest_checkpoint(destination_root)
+    if existing is not None and int(existing.rsplit("/", 1)[-1]) >= int(step):
+        logger.info("%s already has step %s; not carrying %s", destination_root, existing.rsplit("/", 1)[-1], step)
+        return None
+
+    destination = f"{destination_root.rstrip('/')}/{step}"
+    logger.info("Carrying checkpoint %s -> %s", source, destination)
+    copy_prefix(source, destination)
+    return destination
 
 
 def localize_command(command: str, tpu_config: TPUConfigWithType) -> tuple[str, dict[str, str]]:
@@ -236,10 +333,32 @@ def localize_command(command: str, tpu_config: TPUConfigWithType) -> tuple[str, 
             rewrites[uri] = target
             continue
 
+        # A checkpoint ROOT: the commit marker lives one level down, in each step. Serving
+        # needs this shape — a critic is loaded by an orbax CheckpointManager rooted here
+        # and selected by step, so the command cannot name a step directory instead. Copy
+        # the committed steps individually rather than the prefix, which both skips torn
+        # writes and keeps the step layout the manager expects.
+        steps = committed_steps(uri)
+        # A root can hold far more than the launch needs (10k + 20k + odd preemption
+        # saves). Copy only the steps the command actually selects; fall back to all of
+        # them when it names none, since then any of them may be restored.
+        named = steps_named_in(command)
+        if named:
+            wanted = sorted(set(steps) & named)
+            if wanted:
+                steps = wanted
+        if steps:
+            logger.info("Localizing checkpoint root %s: copying committed steps %s", uri, steps)
+            for step in steps:
+                copy_prefix(f"{uri.rstrip('/')}/{step}", f"{target.rstrip('/')}/{step}")
+            rewrites[uri] = target
+            continue
+
         raise ValueError(
-            f"Refusing to localize {uri}: it is neither a single object nor a committed "
-            "checkpoint directory (no commit_success.txt), so copying it could move an "
-            "arbitrary amount of data. Replicate it explicitly if that is what you want."
+            f"Refusing to localize {uri}: it is neither a single object, a committed "
+            "checkpoint directory, nor a root containing committed steps, so copying it "
+            "could move an arbitrary amount of data. Replicate it explicitly if that is "
+            "what you want."
         )
 
     localized = command

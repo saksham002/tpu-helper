@@ -19,7 +19,8 @@ for the remainder of a race.
 import functools
 import json
 import logging
-import subprocess
+
+from tpu_helper.gcloud import run_gcloud
 
 logger = logging.getLogger(__name__)
 
@@ -94,17 +95,19 @@ def _fetch_quota_payload(family: str, project: str) -> dict:
         quota_id = SPOT_QUOTA_IDS[family]
     except KeyError:
         raise ValueError(f"No spot quota metric known for TPU family {family!r}") from None
-    result = subprocess.run(
+    result = run_gcloud(
         [
-            "gcloud", "alpha", "quotas", "info", "describe", quota_id,
+            "alpha",
+            "quotas",
+            "info",
+            "describe",
+            quota_id,
             "--service=tpu.googleapis.com",
-            f"--project={project}",
             "--format=json",
         ],
-        capture_output=True,
-        text=True,
-        timeout=_QUOTA_QUERY_TIMEOUT_SECONDS,
+        project=project,
         check=False,
+        timeout=_QUOTA_QUERY_TIMEOUT_SECONDS,
     )
     if result.returncode != 0:
         raise RuntimeError(f"Failed to read {family} spot quota: {result.stderr.strip()}")

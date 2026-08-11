@@ -1,11 +1,146 @@
 """TPU setup operations for NFS mount and shared environment verification."""
 
 import logging
+import time
 
 from tpu_helper.config import TPUConfigWithType
 from tpu_helper.gcloud import ssh_command
 
 logger = logging.getLogger(__name__)
+
+
+def wait_for_workers(
+    tpu_name: str,
+    config: TPUConfigWithType,
+    *,
+    attempts: int = 5,
+    delay: float = 60.0,
+    timeout: float = 30.0,
+) -> None:
+    """Block until every worker answers ssh, or give up.
+
+    A pod reporting READY has not necessarily finished bringing up all of its workers, and
+    ``--worker=all`` is all-or-nothing: gcloud exits non-zero if a single worker fails, so
+    the first command sent to a fresh pod fails while the rest are still coming up.
+
+    This is the one place that waits. Once every worker has answered once, later commands
+    can be issued normally — so the cost is paid at most once per setup, and each attempt
+    is short enough that a genuinely dead pod is rejected in minutes rather than hung on.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            result = ssh_command(
+                tpu_name,
+                config.zone,
+                "true",
+                project=config.project,
+                worker="all",
+                check=False,
+                timeout=timeout,
+            )
+            if result.returncode == 0:
+                logger.info("All workers of %s answered ssh (attempt %d)", tpu_name, attempt)
+                return
+            detail = f"rc={result.returncode}"
+        except Exception as e:
+            detail = type(e).__name__
+        if attempt < attempts:
+            logger.info(
+                "Not all workers of %s are up yet (%s, attempt %d/%d); waiting %.0fs",
+                tpu_name,
+                detail,
+                attempt,
+                attempts,
+                delay,
+            )
+            time.sleep(delay)
+    raise RuntimeError(
+        f"Workers of {tpu_name} in {config.zone} did not all answer ssh after "
+        f"{attempts} attempts over {(attempts - 1) * delay / 60:.0f} minutes"
+    )
+
+
+# Written on every worker while a launcher is setting a pod up, and removed when it is
+# done. A pod being set up has no python running yet, so a second launcher's idle check
+# reads it as free and claims it; the two then race on apt and ssh and both fail.
+SETUP_MARKER_NAME = ".tpu_helper_setup_in_progress"
+SETUP_MARKER_PATH = f"$HOME/{SETUP_MARKER_NAME}"
+
+
+def try_claim_setup(tpu_name: str, config: TPUConfigWithType) -> bool:
+    """Atomically claim a pod for setup. Returns whether this caller won it.
+
+    `mkdir` without -p fails when the directory exists, so the check and the claim are a
+    single operation. Checking first and touching afterwards leaves a window of seconds —
+    long enough for two launchers sweeping at the same moment to both see the pod as free,
+    which is exactly how two jobs ended up on one TPU.
+    """
+    result = ssh_command(
+        tpu_name,
+        config.zone,
+        f"mkdir {SETUP_MARKER_PATH} 2>/dev/null && echo CLAIMED || echo TAKEN",
+        project=config.project,
+        worker="0",
+        check=False,
+        timeout=180,
+    )
+    if result.returncode != 0:
+        logger.info("Could not claim %s (ssh rc=%s); treating as taken", tpu_name, result.returncode)
+        return False
+    won = "CLAIMED" in result.stdout
+    logger.info("Claim on %s: %s", tpu_name, "won" if won else "already held by another launcher")
+    return won
+
+
+def mark_setup_started(tpu_name: str, config: TPUConfigWithType) -> None:
+    """Ensure the claim exists on every worker, for visibility during setup."""
+    logger.info("Claiming %s for setup (marker on all workers)", tpu_name)
+    ssh_command(
+        tpu_name,
+        config.zone,
+        f"mkdir -p {SETUP_MARKER_PATH}",
+        project=config.project,
+        worker="all",
+        check=False,
+    )
+
+
+def mark_setup_finished(tpu_name: str, config: TPUConfigWithType) -> None:
+    """Release a setup claim. Best effort: a failure here must not mask a setup error."""
+    try:
+        ssh_command(
+            tpu_name,
+            config.zone,
+            f"rm -rf {SETUP_MARKER_PATH}",
+            project=config.project,
+            worker="all",
+            check=False,
+        )
+    except Exception as e:
+        logger.warning("Could not clear the setup marker on %s: %s", tpu_name, e)
+
+
+def setup_in_progress(tpu_name: str, config: TPUConfigWithType) -> bool:
+    """Whether any worker is currently being set up by some launcher.
+
+    Checked across all workers, and a marker on a single one is enough: setup touches
+    every worker, so a partial answer still means someone else got there first.
+    """
+    try:
+        result = ssh_command(
+            tpu_name,
+            config.zone,
+            f"ls -d {SETUP_MARKER_PATH} 2>/dev/null",
+            project=config.project,
+            worker="all",
+            check=False,
+            timeout=180,
+        )
+    except Exception as e:
+        # Cannot prove the pod is free, so treat it as taken rather than collide.
+        logger.warning("Could not read the setup marker on %s (%s); assuming busy", tpu_name, e)
+        return True
+    return SETUP_MARKER_NAME in result.stdout
 
 
 def setup_tpu(tpu_name: str, config: TPUConfigWithType) -> None:
@@ -16,12 +151,19 @@ def setup_tpu(tpu_name: str, config: TPUConfigWithType) -> None:
     are skipped rather than dereferencing a null mount path.
     """
     logger.info("Setting up TPU %s (%s)", tpu_name, "NFS" if config.uses_nfs else "local disk")
-    kill_unattended_upgrades(tpu_name, config)
-    if config.uses_nfs:
-        mount_nfs(tpu_name, config)
-    else:
-        install_host_packages(tpu_name, config)
-    fix_tpu_logs_permissions(tpu_name, config.zone, config.project)
+    # Everything below assumes every worker is reachable; wait for that once, here.
+    wait_for_workers(tpu_name, config)
+    mark_setup_started(tpu_name, config)
+    try:
+        kill_unattended_upgrades(tpu_name, config)
+        if config.uses_nfs:
+            mount_nfs(tpu_name, config)
+        else:
+            install_host_packages(tpu_name, config)
+        fix_tpu_logs_permissions(tpu_name, config.zone, config.project)
+    finally:
+        # Cleared even when setup fails, so a failed attempt does not wedge the pod.
+        mark_setup_finished(tpu_name, config)
     logger.info("TPU %s setup complete", tpu_name)
 
 
@@ -43,7 +185,6 @@ def kill_unattended_upgrades(tpu_name: str, config: TPUConfigWithType) -> None:
         "sudo dpkg --configure -a 2>&1 | tail -3",
         project=config.project,
         worker="all",
-        check=False,
     )
 
 
@@ -56,7 +197,6 @@ def install_host_packages(tpu_name: str, config: TPUConfigWithType) -> None:
         "sudo apt -y update && sudo apt -y install ffmpeg",
         project=config.project,
         worker="all",
-        check=False,
     )
 
 
@@ -140,6 +280,8 @@ def verify_setup(tpu_name: str, config: TPUConfigWithType, nfs_user: str = "") -
     # is that every worker has its own uv. Returning True here would skip the setup step
     # that installs it, and the first command needing uv fails with "command not found".
     if not config.uses_nfs:
+        # check=False: "uv is missing" is the normal answer on a fresh pod and must read as
+        # "not set up yet", not as an exception that escapes this function.
         result = ssh_command(
             tpu_name,
             zone,

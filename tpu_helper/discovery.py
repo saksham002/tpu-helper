@@ -13,7 +13,8 @@ a pod that does not exist yet: its runtime version and accelerator string. Those
 import dataclasses
 import json
 import logging
-import subprocess
+
+from tpu_helper.gcloud import run_gcloud
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,9 @@ class DiscoveredPod:
     state: str
     accelerator_type: str | None = None
     runtime_version: str | None = None
+    # Whether GCP created this pod as preemptible. Reported only by describe; the asset
+    # index does not carry it, so it is None for pods that were only listed.
+    spot: bool | None = None
     nfs_server: str | None = None
     nfs_mount_path: str | None = None
 
@@ -49,17 +53,17 @@ def list_all_tpus(project: str) -> tuple[DiscoveredPod, ...]:
     Uses Cloud Asset Inventory because ``gcloud compute tpus tpu-vm list`` requires an
     explicit ``--zone`` and would otherwise force a scan of every candidate zone.
     """
-    result = subprocess.run(
+    result = run_gcloud(
         [
-            "gcloud", "asset", "search-all-resources",
+            "asset",
+            "search-all-resources",
             f"--scope=projects/{project}",
             "--asset-types=tpu.googleapis.com/Node",
             "--format=json",
         ],
-        capture_output=True,
-        text=True,
-        timeout=_ASSET_TIMEOUT_SECONDS,
+        project=project,
         check=False,
+        timeout=_ASSET_TIMEOUT_SECONDS,
     )
     if result.returncode != 0:
         raise RuntimeError(f"Failed to list TPUs in {project!r}: {result.stderr.strip()}")
@@ -90,17 +94,19 @@ def find_pod(tpu_name: str, *, project: str) -> DiscoveredPod | None:
 
 def describe_pod(tpu_name: str, zone: str, project: str) -> DiscoveredPod:
     """Read a pod's accelerator, runtime and state straight off the resource."""
-    result = subprocess.run(
+    result = run_gcloud(
         [
-            "gcloud", "compute", "tpus", "tpu-vm", "describe", tpu_name,
+            "compute",
+            "tpus",
+            "tpu-vm",
+            "describe",
+            tpu_name,
             f"--zone={zone}",
-            f"--project={project}",
             "--format=json",
         ],
-        capture_output=True,
-        text=True,
-        timeout=_DESCRIBE_TIMEOUT_SECONDS,
+        project=project,
         check=False,
+        timeout=_DESCRIBE_TIMEOUT_SECONDS,
     )
     if result.returncode != 0:
         raise RuntimeError(f"Failed to describe TPU {tpu_name!r} in {zone}: {result.stderr.strip()}")
@@ -114,6 +120,7 @@ def describe_pod(tpu_name: str, zone: str, project: str) -> DiscoveredPod:
         state=payload.get("state", ""),
         accelerator_type=payload.get("acceleratorType"),
         runtime_version=payload.get("runtimeVersion"),
+        spot=bool(payload.get("schedulingConfig", {}).get("spot", False)),
     )
 
 
@@ -144,12 +151,11 @@ def list_filestores(project: str) -> tuple[Filestore, ...]:
     This is what makes NFS availability dynamic: a filer added in a new region later is
     picked up with no code change.
     """
-    result = subprocess.run(
-        ["gcloud", "filestore", "instances", "list", f"--project={project}", "--format=json"],
-        capture_output=True,
-        text=True,
-        timeout=_DESCRIBE_TIMEOUT_SECONDS,
+    result = run_gcloud(
+        ["filestore", "instances", "list", "--format=json"],
+        project=project,
         check=False,
+        timeout=_DESCRIBE_TIMEOUT_SECONDS,
     )
     if result.returncode != 0:
         raise RuntimeError(f"Failed to list Filestore instances in {project!r}: {result.stderr.strip()}")
@@ -192,7 +198,9 @@ def nfs_for_zone(
     unrelated.
     """
     region = _region_of(zone)
-    candidates = [store for store in list_filestores(project) if _region_of(store.zone) == region and store.state == "READY"]
+    candidates = [
+        store for store in list_filestores(project) if _region_of(store.zone) == region and store.state == "READY"
+    ]
     if not candidates:
         logger.info("No Filestore in %s; pod in %s runs in local-disk mode", region, zone)
         return None, None
@@ -200,12 +208,12 @@ def nfs_for_zone(
         only = candidates[0]
         return only.nfs_server, DEFAULT_NFS_MOUNT_PATH
 
-    if disambiguate_with is not None:
-        mounted_server, mounted_path = probe_nfs(
-            disambiguate_with.name, disambiguate_with.zone, project, ssh_user=ssh_user
-        )
+    # A freshly created pod has mounted nothing yet, so it can never answer this itself;
+    # the answer has to come from a pod that was already set up in the region.
+    for pod in _mount_witnesses(region, project, preferred=disambiguate_with):
+        mounted_server, mounted_path = probe_nfs(pod.name, pod.zone, project, ssh_user=ssh_user)
         if mounted_server is not None:
-            logger.info("Region %s has %d filers; %s mounts %s", region, len(candidates), disambiguate_with.name, mounted_server)
+            logger.info("Region %s has %d filers; %s mounts %s", region, len(candidates), pod.name, mounted_server)
             return mounted_server, mounted_path
 
     raise ValueError(
@@ -215,6 +223,22 @@ def nfs_for_zone(
     )
 
 
+def _mount_witnesses(region: str, project: str, *, preferred: DiscoveredPod | None) -> tuple[DiscoveredPod, ...]:
+    """Pods in ``region`` worth asking which filer this region uses, best bet first."""
+    witnesses = [preferred] if preferred is not None else []
+    try:
+        others = list_all_tpus(project)
+    except RuntimeError as error:
+        logger.warning("Could not list pods to disambiguate NFS in %s: %s", region, error)
+        others = ()
+    witnesses.extend(
+        pod
+        for pod in others
+        if _region_of(pod.zone) == region and pod.state == "READY" and pod.name not in {w.name for w in witnesses}
+    )
+    return tuple(witnesses)
+
+
 def probe_nfs(tpu_name: str, zone: str, project: str, *, ssh_user: str | None = None) -> tuple[str | None, str | None]:
     """Ask a live pod what NFS it has mounted, if any.
 
@@ -222,16 +246,18 @@ def probe_nfs(tpu_name: str, zone: str, project: str, *, ssh_user: str | None = 
     disk. Reads worker 0's mount table rather than assuming a per-region NFS server.
     """
     target = f"{ssh_user}@{tpu_name}" if ssh_user else tpu_name
-    result = subprocess.run(
+    result = run_gcloud(
         [
-            "gcloud", "compute", "tpus", "tpu-vm", "ssh", target,
+            "compute",
+            "tpus",
+            "tpu-vm",
+            "ssh",
+            target,
             f"--zone={zone}",
-            f"--project={project}",
             "--worker=0",
             "--command=mount -t nfs,nfs4 2>/dev/null | head -1",
         ],
-        capture_output=True,
-        text=True,
+        project=project,
         timeout=_PROBE_TIMEOUT_SECONDS,
         check=False,
     )

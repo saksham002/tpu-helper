@@ -29,13 +29,19 @@ from tpu_helper.gcloud import get_tpu_state_and_health
 from tpu_helper.gcloud import list_queued_resources
 from tpu_helper.gcloud import list_tpus
 from tpu_helper.gcloud import ssh_command
+from tpu_helper.setup import mark_setup_finished
+from tpu_helper.setup import try_claim_setup
 
 logger = logging.getLogger(__name__)
 
 # A zone that answers "no capacity" clears on its own and is worth retrying; a zone that
 # answers "quota exceeded" never clears within a race and is dropped.
 _STOCKOUT_MARKERS = ("no more capacity", "code 8", "resource_exhausted")
-_QUOTA_MARKERS = ("quota limit", "code 429", "has been exceeded")
+_QUOTA_MARKERS = ("quota limit", "code 429", "has been exceeded", "exhausted. limit")
+_EXISTS_MARKERS = ("already exists", "code 6", "alreadyexists")
+# Having quota for a shape in a zone does not mean the zone offers it, so this is only
+# discoverable by asking. It never clears, which makes the zone worthless for this race.
+_UNSUPPORTED_MARKERS = ("zonal accelerator configurations", "was not found in zone")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,13 +61,29 @@ def _get_short_name(full_name: str) -> str:
 
 
 def classify_create_failure(message: str) -> str:
-    """Return 'stockout', 'quota' or 'unknown' for a failed create."""
+    """Return 'exists', 'stockout', 'quota', 'unsupported' or 'unknown' for a failed create."""
     lowered = message.lower()
     if any(marker in lowered for marker in _QUOTA_MARKERS):
         return "quota"
+    if any(marker in lowered for marker in _UNSUPPORTED_MARKERS):
+        return "unsupported"
     if any(marker in lowered for marker in _STOCKOUT_MARKERS):
         return "stockout"
+    if any(marker in lowered for marker in _EXISTS_MARKERS):
+        return "exists"
     return "unknown"
+
+
+def create_failure_reason(error: Exception) -> str:
+    """The part of a failed gcloud call that says why it failed.
+
+    ``CalledProcessError`` stringifies to the command line, so logging the front of it
+    prints argv and hides the diagnosis behind a truncation.
+    """
+    stderr = getattr(error, "stderr", None)
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    return " ".join(stderr.split())[-300:] if stderr else str(error)[-300:]
 
 
 def is_tpu_available(tpu_name: str, zone: str, project: str, *, ssh_user: str | None = None) -> bool:
@@ -85,8 +107,7 @@ def is_tpu_available(tpu_name: str, zone: str, project: str, *, ssh_user: str | 
         logger.warning("Failed to reach TPU %s: %s", tpu_name, e)
         return False
     if result.returncode != 0:
-        logger.info("TPU %s is unreachable (ssh exit %s); not treating it as idle",
-                    tpu_name, result.returncode)
+        logger.info("TPU %s is unreachable (ssh exit %s); not treating it as idle", tpu_name, result.returncode)
         return False
     has_python = bool(result.stdout.strip())
     if has_python:
@@ -172,19 +193,28 @@ def find_available_tpu(
     Searches every location via Cloud Asset Inventory rather than one configured zone, so
     a pod created in a zone this code has never heard of is still reused.
 
-    ``reclaim_owned`` additionally takes back a busy pod, but only one whose name carries
-    ``resource_owner`` — so a pod belonging to another user is never disturbed, however
-    idle it looks.
+    Any READY, idle pod of the right shape is reused regardless of whose name it carries.
+    ``reclaim_owned`` additionally takes back a *busy* pod, but only one whose name carries
+    ``resource_owner`` — killing another user's processes is never acceptable, while
+    borrowing a pod they are not using is.
     """
     wanted_accelerator = accelerator_type_for(tpu_type)
     type_prefix = get_tpu_type_prefix(tpu_type)
 
-    for pod in discovery.list_all_tpus(project):
+    # Borrowing someone else's idle pod is allowed, but this user's own pods are tried
+    # first: taking a colleague's while one of yours sits free needlessly puts your work
+    # on a pod they may want back.
+    candidates = sorted(
+        discovery.list_all_tpus(project),
+        key=lambda pod: 0 if resource_owner and resource_owner in pod.name else 1,
+    )
+
+    for pod in candidates:
         if pod.state != "READY" or not pod.name.startswith(type_prefix):
             continue
+        # Ownership does not gate *use*: an idle pod of the right shape is usable by
+        # anyone. It gates only whether we may kill what is running on it.
         owned = resource_owner is not None and resource_owner in pod.name
-        if resource_owner is not None and not owned:
-            continue
         try:
             described = discovery.describe_pod(pod.name, pod.zone, project)
             if described.accelerator_type != wanted_accelerator:
@@ -195,15 +225,33 @@ def find_available_tpu(
             logger.info("Skipping %s: %s", pod.name, str(e)[:120])
             continue
         if is_spot:
+            # Reusing a RESERVED pod for a spot launch silently defeats the request: the
+            # caller asked for preemptible capacity, and stamping is_spot on a reserved
+            # pod's config only relabels it. Skip anything GCP did not create as spot.
+            if described.spot is not True:
+                logger.info("Skipping %s in %s: not a spot pod", pod.name, pod.zone)
+                continue
             config = dataclasses.replace(config, is_spot=True)
         # Same bar as the race: a pod that is not READY/HEALTHY is adopted only to fail
         # later during sync. Asset Inventory's state lags, so this re-checks it live.
         if not _is_tpu_usable(pod.name, config):
             logger.info("Skipping %s in %s: not READY/HEALTHY", pod.name, config.zone)
             continue
+        # "No python running" is not the same as free: a pod another launcher is still
+        # setting up has nothing running yet, and claiming it makes the two race on apt
+        # and ssh until both fail.
+        # Claim atomically rather than checking then claiming: two launchers sweeping in
+        # the same second would both pass a check and both take the pod.
+        if not try_claim_setup(pod.name, config):
+            logger.info("Skipping %s in %s: another launcher claimed it", pod.name, config.zone)
+            continue
         if is_tpu_available(pod.name, config.zone, project, ssh_user=config.ssh_user):
             logger.info("Reusing available TPU %s in %s", pod.name, config.zone)
             return TPUAllocation(name=pod.name, config=config)
+        # The claim is taken before the pod is known to be idle, so a pod that turns out to
+        # be busy has to have it handed back. Leaving it behind would make every later sweep
+        # skip a pod this launcher never used.
+        mark_setup_finished(pod.name, config)
         if reclaim_owned and owned:
             # Never kill this user's own work. Anything else on their pod is stale or
             # foreign and may be cleared. Undetermined ownership counts as "theirs".
@@ -213,9 +261,7 @@ def find_available_tpu(
                 logger.info("%s is busy and process ownership is unknown; leaving it alone", pod.name)
                 continue
             if remote_login in owners:
-                logger.info(
-                    "%s is running %s's own processes; leaving it alone", pod.name, remote_login
-                )
+                logger.info("%s is running %s's own processes; leaving it alone", pod.name, remote_login)
                 continue
             logger.info("%s is busy with foreign/stale processes %s", pod.name, sorted(owners))
             reclaim_tpu(pod.name, config)
@@ -349,7 +395,10 @@ def cleanup_preempted(tpu_type: str, *, project: str) -> None:
         queued = list_queued_resources(
             zone,
             project,
-            filter_expr=f"state.state=SUSPENDED AND tpu.nodeSpec.node.acceleratorType~'{wanted_accelerator}'",
+            filter_expr=(
+                f"(state.state=SUSPENDED OR state.state=FAILED) AND "
+                f"tpu.nodeSpec.node.acceleratorType~'{wanted_accelerator}'"
+            ),
         )
         for qr in queued:
             name = _get_short_name(qr.get("name", ""))
@@ -361,8 +410,18 @@ def cleanup_preempted(tpu_type: str, *, project: str) -> None:
 
 
 def is_tpu_preempted(tpu_name: str, zone: str, project: str) -> bool:
-    """Check if a TPU has been preempted."""
-    return get_tpu_state(tpu_name, zone, project) == "PREEMPTED"
+    """Whether a TPU is gone as far as a running job is concerned.
+
+    A pod that has been deleted outright reports no state at all rather than PREEMPTED —
+    GCP removes the resource, it does not leave a tombstone. Treating only the PREEMPTED
+    string as preemption means a deleted pod falls through to the generic failure path and
+    skips the retry that exists for exactly this case.
+    """
+    state = get_tpu_state(tpu_name, zone, project)
+    if state is None:
+        logger.info("TPU %s no longer exists in %s; treating as preempted", tpu_name, zone)
+        return True
+    return state == "PREEMPTED"
 
 
 def _prepare_candidate(name: str, config: TPUConfigWithType, cancel: threading.Event) -> None:
@@ -372,9 +431,40 @@ def _prepare_candidate(name: str, config: TPUConfigWithType, cancel: threading.E
     try:
         create_tpu(config.tpu_type, config, tpu_name=name)
     except Exception as e:
-        kind = classify_create_failure(str(e))
-        logger.info("Candidate %s in %s failed (%s): %s", name, config.zone, kind, str(e)[:160])
+        reason = create_failure_reason(e)
+        kind = classify_create_failure(reason)
+        logger.info("Candidate %s in %s failed (%s): %s", name, config.zone, kind, reason)
+        # A queued resource already under this name in this zone is an earlier attempt for
+        # the same pod still in flight. Racing it is the point, so keep the zone rather
+        # than abandoning capacity that may be about to land.
+        if kind == "exists":
+            logger.info("Adopting in-flight queued resource %s in %s", name, config.zone)
+            return
         raise
+
+
+def _requeue_failed(name: str, config: TPUConfigWithType) -> bool:
+    """Re-submit a candidate whose queued resource gave up. Returns whether it was re-submitted.
+
+    A FAILED queued resource never becomes a node, so a race polling for that node waits out
+    its entire timeout for capacity that was already refused.
+    """
+    queued = describe_queued_resource(name, config.zone, config.project)
+    state = queued.get("state", {}).get("state") if queued else None
+    # No resource at all is as dead as a FAILED one: the zone's create never landed, or a
+    # previous re-submission deleted the old resource and could not replace it. Either way
+    # nothing is in flight, so polling this candidate can only ever time out.
+    if queued is not None and state != "FAILED":
+        return False
+    logger.info("Queued resource %s in %s is %s; re-submitting", name, config.zone, state or "absent")
+    try:
+        if queued is not None:
+            delete_queued_resource(name, config.zone, config.project)
+        create_tpu(config.tpu_type, config, tpu_name=name)
+    except Exception as e:
+        logger.info("Could not re-submit %s in %s: %s", name, config.zone, create_failure_reason(e))
+        return False
+    return True
 
 
 def _cleanup_losers(
@@ -427,7 +517,9 @@ def race_spot_tpu(
         raise RuntimeError(f"No zone could be prepared for a {tpu_type} race")
     logger.info(
         "Racing %s across %d zones: %s",
-        tpu_type, len(candidates), {z: n for z, (n, _) in candidates.items()},
+        tpu_type,
+        len(candidates),
+        {z: n for z, (n, _) in candidates.items()},
     )
 
     cancel = threading.Event()
@@ -447,22 +539,29 @@ def race_spot_tpu(
                 if not future.done() or config.zone in dropped:
                     continue
                 error = future.exception()
-                if error is not None and classify_create_failure(str(error)) == "quota":
-                    logger.info("Dropping %s: zone is quota-capped, retrying will not clear it", config.zone)
+                if error is None:
+                    continue
+                # Both verdicts are permanent for this race: more waiting cannot grant quota,
+                # and a zone that does not offer the shape will never start offering it.
+                kind = classify_create_failure(create_failure_reason(error))
+                if kind in ("quota", "unsupported"):
+                    logger.info("Dropping %s: %s, retrying will not clear it", config.zone, kind)
                     dropped.add(config.zone)
 
             live = [(name, config) for zone, (name, config) in candidates.items() if zone not in dropped]
             if not live:
-                raise RuntimeError(f"Every zone is quota-capped for {tpu_type}")
+                raise RuntimeError(f"No zone can supply {tpu_type}: every candidate is quota-capped or unsupported")
 
             for name, config in live:
-                if _is_tpu_usable(name, config):
-                    cancel.set()
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    logger.info("Race winner: %s in %s", name, config.zone)
-                    _cleanup_losers(candidates, keep=config.zone)
-                    described = discovery.describe_pod(name, config.zone, project)
-                    return TPUAllocation(name=name, config=with_discovered_nfs(config, pod=described))
+                if not _is_tpu_usable(name, config):
+                    _requeue_failed(name, config)
+                    continue
+                cancel.set()
+                executor.shutdown(wait=False, cancel_futures=True)
+                logger.info("Race winner: %s in %s", name, config.zone)
+                _cleanup_losers(candidates, keep=config.zone)
+                described = discovery.describe_pod(name, config.zone, project)
+                return TPUAllocation(name=name, config=with_discovered_nfs(config, pod=described))
             time.sleep(poll_interval)
     except BaseException:
         cancel.set()
@@ -490,4 +589,12 @@ def allocate_spot_tpu(
     )
     if reused is not None:
         return reused
+
+    # A preempted pod is not removed by GCP; it lingers holding its name and its share of
+    # quota, and _next_free_name counts it, so indices climb every failed attempt. Clear
+    # the family's carcasses before asking for new capacity.
+    try:
+        cleanup_preempted(tpu_type, project=project)
+    except Exception as e:
+        logger.warning("Could not clean up preempted %s resources: %s", tpu_type, e)
     return race_spot_tpu(tpu_type, user=user, project=project, timeout=timeout)
