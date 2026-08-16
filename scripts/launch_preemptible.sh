@@ -55,6 +55,10 @@ log() { echo "[$(date -Is)] $*"; }
 
 log "spot launch: tpu_type=$TPU_TYPE"
 log "command: $TRAIN_COMMAND"
+# Logged because they decide where checkpoints come from and when the run is considered
+# finished; without them the log cannot explain what the launcher actually did.
+log "done-marker: ${DONE_MARKER:-none}"
+log "extra args: ${EXTRA_ARGS[*]:-none}"
 
 cd "$REPO_DIR" || exit 1
 if [ -n "$VENV" ]; then

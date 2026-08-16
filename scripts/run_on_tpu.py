@@ -26,7 +26,9 @@ Example usage:
 """
 
 import dataclasses
+import json
 import logging
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -36,8 +38,7 @@ import time
 import tyro
 
 from tpu_helper.buckets import localize_command
-from tpu_helper.code_sync import install_deps
-from tpu_helper.code_sync import install_uv
+from tpu_helper.code_sync import ensure_uv_environment
 from tpu_helper.code_sync import stage_file
 from tpu_helper.code_sync import sync_code
 from tpu_helper.code_sync import sync_wandb_credentials
@@ -48,10 +49,15 @@ from tpu_helper.config import get_worker_count
 from tpu_helper.config import resolve_from_pod
 from tpu_helper.gcloud import ssh_command
 from tpu_helper.job import JobRunner
+from tpu_helper.job import JobStatus
 from tpu_helper.manager import TPUAllocation
 from tpu_helper.manager import allocate_spot_tpu
 from tpu_helper.manager import cleanup_preempted
 from tpu_helper.manager import find_available_tpu
+from tpu_helper.manager import is_tpu_preempted
+from tpu_helper.manager import running_process_owners
+from tpu_helper.setup import mark_setup_finished
+from tpu_helper.setup import mark_setup_started
 from tpu_helper.setup import setup_tpu
 from tpu_helper.setup import verify_setup
 from tpu_helper.slack import SlackNotifier
@@ -142,6 +148,65 @@ class TPUJobConfig:
     local_tmux: bool = True
     """Create a local tmux session with one window per worker for viewing outputs."""
 
+    post_launch_hook: str = ""
+    """Command run locally right after the job starts on a pod, and again after every
+    preemption retry, since each retry is a fresh pod that needs the same treatment. It is
+    launched in the background so job monitoring is never blocked, and receives the pod's
+    identity through the environment: TPU_NAME, TPU_ZONE, TPU_PROJECT, TPU_WORKER_COUNT and
+    TPU_COMMAND (the localized command, so the hook can read the flags the run actually
+    uses). Anything the hook needs to know about the run is in those five variables."""
+
+    endpoint_file: str | None = None
+    """Path to write the allocated pod's name and zone to, as JSON, once it is resolved.
+    A spot race picks both at runtime, so a client that has to reach the job (an eval
+    hitting a policy server, say) has no other way to learn where it landed. Rewritten on
+    every preemption retry, so the reader always sees the pod currently serving."""
+
+
+def run_post_launch_hook(config: TPUJobConfig, tpu_name: str, tpu_config) -> None:
+    """Start the post-launch hook for the pod the job was just started on.
+
+    Runs per attempt rather than per launch: a preemption retry puts the job on a fresh
+    pod whose local state starts empty, so whatever the hook sets up has to be redone
+    there. Failure is logged and never propagated — a hook is an accompaniment to the run,
+    not a precondition for it.
+    """
+    if not config.post_launch_hook:
+        return
+    env = {
+        **os.environ,
+        "TPU_NAME": tpu_name,
+        "TPU_ZONE": tpu_config.zone,
+        "TPU_PROJECT": tpu_config.project,
+        "TPU_WORKER_COUNT": str(get_worker_count(config.tpu_type)),
+        "TPU_COMMAND": config.command,
+    }
+    logger.info("Starting post-launch hook on %s: %s", tpu_name, config.post_launch_hook)
+    try:
+        # shell=True is deliberate: the hook is operator-supplied, exactly like the
+        # training command this script already runs.
+        subprocess.Popen(
+            config.post_launch_hook,
+            shell=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception as e:
+        logger.warning("Could not start post-launch hook: %s", e)
+
+
+def preemption_retry_available(config: TPUJobConfig, retry_count: int) -> bool:
+    """Whether losing the pod right now may be answered by re-acquiring one.
+
+    Only a spot launch can re-acquire: a reserved launch would go looking for an idle pod
+    that the preemption just removed.
+    """
+    if not (config.retry_on_preemption and config.spot):
+        return False
+    return config.max_retries is None or retry_count < config.max_retries
+
 
 def find_or_create_tpu(config: TPUJobConfig) -> TPUAllocation:
     """Resolve the pod to run on, and where it lives.
@@ -155,6 +220,20 @@ def find_or_create_tpu(config: TPUJobConfig) -> TPUAllocation:
         resolved = resolve_from_pod(
             config.tpu_name, user=config.user, project=config.project, tpu_type=config.tpu_type
         )
+        # Naming a pod says which one to use, not that it is free. Pods are shared, and a
+        # pod that was idle when the launch was prepared may have been claimed since; a
+        # second job on the same TPU makes one of the two fail on the accelerator lock.
+        owners = running_process_owners(config.tpu_name, resolved)
+        if owners is None:
+            raise RuntimeError(
+                f"Cannot tell what is running on {config.tpu_name}; refusing to start a job on it. "
+                "Check the pod by hand, or omit --tpu-name to pick an idle pod automatically."
+            )
+        if owners:
+            raise RuntimeError(
+                f"{config.tpu_name} is already busy with processes owned by {sorted(owners)}. "
+                "Wait for it to free up, or omit --tpu-name to pick an idle pod automatically."
+            )
         return TPUAllocation(name=config.tpu_name, config=resolved)
 
     if config.spot:
@@ -194,7 +273,10 @@ def adjust_mesh_flags(command: str, tpu_config) -> str:
     The host count is always an axis, so it is the safe choice. Only applied when the
     command does not already pin the value.
     """
-    if tpu_config.family != "v6e" or "--fsdp-devices" in command:
+    # Match any namespaced spelling (`--fsdp-devices`, `--critic.fsdp-devices`, ...): a
+    # command that already pins the axis under a subcommand prefix must not have a second,
+    # top-level flag appended, which its CLI would reject outright.
+    if tpu_config.family != "v6e" or "fsdp-devices" in command:
         return command
     hosts = get_worker_count(tpu_config.tpu_type)
     logger.info("Setting --fsdp-devices=%d for %s (mesh [4, %d, 1])", hosts, tpu_config.tpu_type, hosts)
@@ -257,10 +339,29 @@ def consume_done_marker(marker: str | None) -> bool:
 
 
 def command_with_done_marker(command: str, marker: str | None) -> str:
-    """Append marker creation so only a successful command records completion."""
+    """Append marker creation so only a successful command records completion.
+
+    Written by one worker only. The command runs on every worker, and GCS rate-limits
+    mutation of a *single* object, so N workers creating the same marker at the same
+    instant means one succeeds and the rest get HTTP 429 — which fails their half of the
+    chain and reports a finished run as a failure. The worker index comes from the
+    hostname's ``-w-<index>`` suffix; TPU_WORKER_ID is not set in the ssh environment.
+    A hostname without that suffix is a single host, which therefore writes it too.
+
+    The marker tail is one brace group: ``&&`` binds only to the first command of a
+    ``;``-separated list, so an ungrouped tail runs even when the command fails — a crash
+    then reports itself finished. ``-n "$h"`` guards the single-host branch for the same
+    reason: if the failed chain skipped the hostname assignment, both ``$w`` and ``$h``
+    are empty and ``[ "$w" = "$h" ]`` alone would match.
+    """
     if not marker:
         return command
-    return f"{command} && gcloud storage cp /dev/null {marker}"
+    return (
+        f"{command} && "
+        f"{{ h=$(hostname); w=${{h##*-w-}}; "
+        f'if [ -n "$h" ] && {{ [ "$w" = 0 ] || [ "$w" = "$h" ]; }}; then '
+        f"gcloud storage cp /dev/null {marker}; fi; }}"
+    )
 
 
 def run_job(config: TPUJobConfig) -> int:
@@ -291,6 +392,20 @@ def run_job(config: TPUJobConfig) -> int:
         tpu_name = allocation.name
         tpu_config = allocation.config
 
+        if config.endpoint_file:
+            # Written before setup rather than after the job starts: a client that blocks
+            # on this file should be free to begin probing while the pod is still being
+            # prepared, and setup on a fresh spot pod takes minutes.
+            endpoint = {"name": tpu_name, "zone": tpu_config.zone, "project": tpu_config.project}
+            Path(config.endpoint_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(config.endpoint_file).write_text(json.dumps(endpoint))
+            logger.info("Wrote endpoint %s to %s", endpoint, config.endpoint_file)
+
+        # Claim the pod the moment it is ours. Marking inside setup_tpu is too late: the
+        # localize and verify steps before it take minutes, during which the pod has no
+        # processes and a second launcher's idle check reads it as free.
+        mark_setup_started(tpu_name, tpu_config)
+
         # Remote paths depend on whether this pod has a shared filesystem, which is only
         # known once it is allocated: a local-disk pod keeps everything in each worker's
         # own home directory.
@@ -316,6 +431,7 @@ def run_job(config: TPUJobConfig) -> int:
             except Exception as e:
                 logger.error("Failed to localize GCS paths for %s: %s", tpu_config.zone, e)
                 notifier.notify_error(tpu_name, str(e), config.command)
+                mark_setup_finished(tpu_name, tpu_config)
                 return 1
             if rewrites:
                 config = dataclasses.replace(config, command=localized)
@@ -327,14 +443,27 @@ def run_job(config: TPUJobConfig) -> int:
             try:
                 setup_tpu(tpu_name, tpu_config)
                 if not tpu_config.uses_nfs:
-                    # Each worker needs its own uv and its own copy of the PaliGemma
-                    # weights; neither can be shared without a filesystem.
-                    install_uv(tpu_name, tpu_config.zone, tpu_config.project)
+                    # Without a shared filesystem each worker needs its own copy of any
+                    # large read-only asset. uv is handled with the rest of the
+                    # environment, after the code is synced, by the same path both pod
+                    # types take.
                     for spec in config.stage_files:
                         stage_file(tpu_name, tpu_config.zone, tpu_config.project, spec)
             except Exception as e:
+                # A spot pod can vanish mid-setup, and every remaining ssh then hangs to its
+                # timeout and surfaces as a setup error. Retrying is the whole point of
+                # --retry-on-preemption, so ask the pod before giving up on the run.
+                if preemption_retry_available(config, retry_count) and is_tpu_preempted(
+                    tpu_name, tpu_config.zone, tpu_config.project
+                ):
+                    logger.info("%s was preempted during setup; re-acquiring", tpu_name)
+                    retry_count += 1
+                    cleanup_preempted(config.tpu_type, project=config.project)
+                    mark_setup_finished(tpu_name, tpu_config)
+                    continue
                 logger.error("Failed to setup TPU: %s", e)
                 notifier.notify_error(tpu_name, f"Setup failed: {e}", config.command)
+                mark_setup_finished(tpu_name, tpu_config)
                 return 1
 
         if config.sync_code:
@@ -348,26 +477,37 @@ def run_job(config: TPUJobConfig) -> int:
                     tpu_config.project,
                     workers=sync_workers,
                 )
-                # Dependencies first: on a local-disk pod the venv does not exist yet and
-                # everything downstream installs into it. On NFS it is pre-built.
-                if config.install_deps or not tpu_config.uses_nfs:
-                    install_deps(
-                        tpu_name, tpu_config.zone, config.working_dir, tpu_config.project,
-                        tpu_config.nfs_mount_path if tpu_config.uses_nfs else None,
-                        nfs_user=nfs_user,
-                    )
+                # Whether the pod has a shared filesystem decides only *where* that
+                # environment lives — not whether this step runs. A filer that was never
+                # provisioned has no uv and no venv, so presence is what is checked.
+                ensure_uv_environment(
+                    tpu_name,
+                    tpu_config.zone,
+                    config.working_dir,
+                    tpu_config.project,
+                    nfs_mount_path=tpu_config.nfs_mount_path if tpu_config.uses_nfs else None,
+                    nfs_user=nfs_user,
+                    force=config.install_deps,
+                )
                 sync_wandb_credentials(tpu_name, tpu_config.zone, tpu_config.project)
-            except subprocess.CalledProcessError as e:
-                logger.error("Failed to sync code: %s", e)
-                if e.stdout:
-                    logger.error("Command stdout:\n%s", e.stdout)
-                if e.stderr:
-                    logger.error("Command stderr:\n%s", e.stderr)
-                notifier.notify_error(tpu_name, f"Code sync failed: {e}", config.command)
-                return 1
             except Exception as e:
+                # Same exposure as setup: a pod lost mid-sync surfaces as an rsync/ssh error.
+                if preemption_retry_available(config, retry_count) and is_tpu_preempted(
+                    tpu_name, tpu_config.zone, tpu_config.project
+                ):
+                    logger.info("%s was preempted during code sync; re-acquiring", tpu_name)
+                    retry_count += 1
+                    cleanup_preempted(config.tpu_type, project=config.project)
+                    mark_setup_finished(tpu_name, tpu_config)
+                    continue
                 logger.error("Failed to sync code: %s", e)
+                if isinstance(e, subprocess.CalledProcessError):
+                    if e.stdout:
+                        logger.error("Command stdout:\n%s", e.stdout)
+                    if e.stderr:
+                        logger.error("Command stderr:\n%s", e.stderr)
                 notifier.notify_error(tpu_name, f"Code sync failed: {e}", config.command)
+                mark_setup_finished(tpu_name, tpu_config)
                 return 1
 
         num_workers = get_worker_count(config.tpu_type)
@@ -382,6 +522,7 @@ def run_job(config: TPUJobConfig) -> int:
             nfs_user = config.nfs_user,
         )
 
+        mark_setup_finished(tpu_name, tpu_config)
         notifier.notify_started(tpu_name, config.tpu_type, config.command)
         start_time = time.time()
 
@@ -391,6 +532,8 @@ def run_job(config: TPUJobConfig) -> int:
             logger.error("Failed to start job: %s", e)
             notifier.notify_error(tpu_name, f"Failed to start job: {e}", config.command)
             return 1
+
+        run_post_launch_hook(config, tpu_name, tpu_config)
 
         if config.local_tmux and runner.create_local_tmux_session():
             logger.info(
@@ -422,7 +565,18 @@ def run_job(config: TPUJobConfig) -> int:
             guard_thread.start()
 
         try:
-            status = runner.monitor_job(poll_interval=config.poll_interval)
+            try:
+                status = runner.monitor_job(poll_interval=config.poll_interval)
+            except Exception as monitor_error:
+                # Monitoring throws when the pod stops answering — a timed-out ssh, a
+                # vanished resource. That is overwhelmingly a preemption, and treating it
+                # as a generic failure skips the retry loop that exists for exactly it.
+                stop_guard.set()
+                logger.warning("Monitoring %s failed (%s); checking the pod", tpu_name, monitor_error)
+                if not is_tpu_preempted(tpu_name, tpu_config.zone, tpu_config.project):
+                    raise
+                logger.info("%s is gone; treating as preemption", tpu_name)
+                status = JobStatus(state="preempted")
             stop_guard.set()
             duration = time.time() - start_time
 
@@ -432,6 +586,10 @@ def run_job(config: TPUJobConfig) -> int:
                 return 1
 
             if status.state == "completed":
+                # Clear the handshake here as well: reaching this branch means the run
+                # finished in *this* process, and a marker left behind would make the next
+                # legitimate launch of the same command a no-op.
+                consume_done_marker(config.done_marker)
                 notifier.notify_completion(tpu_name, config.command, duration, success=True)
                 logger.info("Job completed successfully in %s", _format_duration(duration))
                 return 0
