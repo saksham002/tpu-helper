@@ -1,4 +1,11 @@
-"""Slack notification utilities for TPU jobs."""
+"""Slack notifications for the events worth a person's attention.
+
+A job starting is the handshake that the launch worked; a run completing or failing is what
+nobody reads the log of an unattended launcher for; a preemption and an expired gcloud
+credential both need a person. Progress milestones are opt-in. Everything else the launcher
+does is visible in the log it already writes, and paging on it trains the reader to ignore
+the channel. Credential expiry is sent from :mod:`tpu_helper.gcloud`, where it is detected.
+"""
 
 import logging
 import os
@@ -83,113 +90,39 @@ class SlackNotifier:
             logger.warning("Failed to send Slack webhook: %s", e)
             return False
 
-    def notify_started(self, tpu_name: str, tpu_type: str, command: str) -> bool:
-        """Notify that a job has started.
-
-        Args:
-            tpu_name: TPU VM name
-            tpu_type: TPU type (e.g., "v6e-8")
-            command: Command being run
-
-        Returns:
-            True if notification was sent
-        """
-        message = f":rocket: *TPU Job Started*\nTPU: {tpu_name} | Type: {tpu_type}\nCommand: `{command}`"
-        return self.send(message)
-
-    def notify_error(self, tpu_name: str, error: str, command: str) -> bool:
-        """Notify that a job encountered an error.
-
-        Args:
-            tpu_name: TPU VM name
-            error: Error message
-            command: Command that failed
-
-        Returns:
-            True if notification was sent
-        """
-        message = f":x: *TPU Job Error*\nTPU: {tpu_name}\nError: {error}\nCommand: `{command}`"
-        return self.send(message)
-
-    def notify_preemption(
-        self,
-        tpu_name: str,
-        command: str,
-        retry_count: int,
-        max_retries: int | None,
-    ) -> bool:
-        """Notify that a TPU was preempted.
-
-        Args:
-            tpu_name: TPU VM name
-            command: Command that was interrupted
-            retry_count: Current retry attempt number
-            max_retries: Maximum number of retries (None for infinite)
-
-        Returns:
-            True if notification was sent
-        """
-        retry_info = f"retry {retry_count}"
-        if max_retries is not None:
-            retry_info += f"/{max_retries}"
-
-        message = (
-            f":warning: *TPU Preempted* ({retry_info})\n"
-            f"TPU: {tpu_name}\n"
-            f"Creating new TPU and retrying...\n"
-            f"Command: `{command}`"
+    def notify_started(self, tpu_name: str, tpu_type: str, zone: str, run_id: str, command: str) -> bool:
+        """A job has just been started on a pod."""
+        return self.send(
+            f":rocket: *TPU job started*\n"
+            f"• pod: {tpu_name} ({tpu_type}, {zone})\n"
+            f"• run: `{run_id}`\n"
+            f"• command: `{command}`"
         )
-        return self.send(message)
+
+    def notify_preemption(self, tpu_name: str, run_id: str, retry_count: int, max_retries: int | None) -> bool:
+        """A pod was preempted out from under a running job."""
+        budget = f"{retry_count}" if max_retries is None else f"{retry_count}/{max_retries}"
+        return self.send(f":warning: *TPU preempted* (retry {budget})\n• pod: {tpu_name}\n• run: `{run_id}`")
 
     def notify_completion(
-        self,
-        tpu_name: str,
-        command: str,
-        duration_seconds: float,
-        *,
-        success: bool,
-        output_tail: str = "",
+        self, tpu_name: str, run_id: str, duration: str, *, success: bool, output_tail: str = ""
     ) -> bool:
-        """Notify that a job completed.
+        """A run reached its end, either way.
 
-        Args:
-            tpu_name: TPU VM name
-            command: Command that completed
-            duration_seconds: How long the job ran
-            success: Whether the job succeeded
-            output_tail: Last lines of output (included in failure messages)
-
-        Returns:
-            True if notification was sent
+        The launcher used to notify only on start and preemption, on the reasoning that a
+        finish is visible in the log it already writes. That holds for an attended run; it
+        does not for one left on a launcher host, where nobody is reading the log and the
+        two things worth knowing are exactly "it finished" and "it died". The failing tail
+        is carried with the message so the common case needs no ssh at all.
         """
-        duration_str = _format_duration(duration_seconds)
-
-        if success:
-            emoji = ":white_check_mark:"
-            title = "Job Completed"
-        else:
-            emoji = ":x:"
-            title = "Job Failed"
-
-        message = f"{emoji} *{title}*\nTPU: {tpu_name} | Duration: {duration_str}\nCommand: `{command}`"
-
-        # Include error output for failed jobs
+        headline = ":white_check_mark: *Run completed*" if success else ":x: *Run failed*"
+        message = f"{headline}\n• pod: {tpu_name}\n• run: `{run_id}`\n• duration: {duration}"
         if not success and output_tail:
-            # Truncate to last 500 chars to fit Slack message limits
-            truncated = output_tail[-500:] if len(output_tail) > 500 else output_tail
-            message += f"\n```\n{truncated}\n```"
-
+            # Slack rejects very long messages, and the useful part of a traceback is its end.
+            message += f"\n```\n{output_tail[-500:]}\n```"
         return self.send(message)
 
-
-def _format_duration(seconds: float) -> str:
-    """Format duration in human-readable form."""
-    if seconds < 60:
-        return f"{int(seconds)}s"
-    if seconds < 3600:
-        minutes = int(seconds / 60)
-        secs = int(seconds % 60)
-        return f"{minutes}m {secs}s"
-    hours = int(seconds / 3600)
-    minutes = int((seconds % 3600) / 60)
-    return f"{hours}h {minutes}m"
+    def notify_progress(self, tpu_name: str, run_id: str, percent: int, detail: str = "") -> bool:
+        """A run crossed a progress milestone. See ``--progress-pattern``."""
+        suffix = f" ({detail})" if detail else ""
+        return self.send(f":bar_chart: *{percent}% complete*{suffix}\n• pod: {tpu_name}\n• run: `{run_id}`")

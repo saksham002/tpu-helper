@@ -13,6 +13,7 @@ a pod that does not exist yet: its runtime version and accelerator string. Those
 import dataclasses
 import json
 import logging
+import os
 
 from tpu_helper.gcloud import run_gcloud
 
@@ -22,9 +23,10 @@ _ASSET_TIMEOUT_SECONDS = 240
 _DESCRIBE_TIMEOUT_SECONDS = 180
 _PROBE_TIMEOUT_SECONDS = 240
 
-# Where every pod mounts its filer. Not discoverable before the first mount, and uniform
-# across the project; a live pod's actual mount point overrides it via probe_nfs.
-DEFAULT_NFS_MOUNT_PATH = "/nfs/aidm_nfs"
+# Where the launcher mounts a filer on a pod that has not mounted one yet. Not discoverable
+# before the first mount, so it is set per deployment with TPU_HELPER_NFS_MOUNT_PATH; a live
+# pod's actual mount point overrides it via probe_nfs.
+DEFAULT_NFS_MOUNT_PATH = os.environ.get("TPU_HELPER_NFS_MOUNT_PATH", "/mnt/nfs")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,11 +87,23 @@ def list_all_tpus(project: str) -> tuple[DiscoveredPod, ...]:
 
 
 def find_pod(tpu_name: str, *, project: str) -> DiscoveredPod | None:
-    """Locate one pod by name without being told its zone."""
-    for pod in list_all_tpus(project):
-        if pod.name == tpu_name:
-            return pod
-    return None
+    """Locate one pod by name without being told its zone.
+
+    Pod names are unique only WITHIN a zone, so the same name can exist in several at
+    once — spot races reuse low indices per zone. Returning the first match made a launch
+    silently target a pod on another continent, so an ambiguous name is an error the
+    caller has to resolve by passing a zone.
+    """
+    matches = [pod for pod in list_all_tpus(project) if pod.name == tpu_name]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        zones = ", ".join(sorted(pod.zone for pod in matches))
+        raise ValueError(
+            f"TPU {tpu_name!r} exists in more than one zone ({zones}); pass an explicit zone "
+            "rather than letting the inventory order decide which pod is meant."
+        )
+    return matches[0]
 
 
 def describe_pod(tpu_name: str, zone: str, project: str) -> DiscoveredPod:
@@ -266,7 +280,7 @@ def probe_nfs(tpu_name: str, zone: str, project: str, *, ssh_user: str | None = 
         return None, None
 
     for line in result.stdout.splitlines():
-        # "10.155.154.42:/europe on /nfs/aidm_nfs type nfs4 (rw,...)"
+        # "10.0.0.2:/share on /mnt/nfs type nfs4 (rw,...)"
         parts = line.split()
         if len(parts) >= 3 and parts[1] == "on" and ":" in parts[0]:
             logger.info("Discovered NFS on %s: %s at %s", tpu_name, parts[0], parts[2])

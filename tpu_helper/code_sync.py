@@ -1,37 +1,46 @@
-"""Code synchronization utilities for TPU."""
+"""Getting code, dependencies and credentials onto a pod.
 
-from collections.abc import Sequence
+Every function takes the pod's :class:`~tpu_helper.config.RemoteLayout`, so where things
+go and which workers they go to is decided once, by the layout, rather than re-derived from
+an NFS mount path and a defaulted user name in each signature.
+"""
+
 import concurrent.futures
 import logging
 from pathlib import Path
 import subprocess
 
+from tpu_helper.config import PodConfig
+from tpu_helper.config import RemoteLayout
 from tpu_helper.gcloud import _apply_ssh_user
 from tpu_helper.gcloud import ssh_command
 
 logger = logging.getLogger(__name__)
 
+# Big gitignored trees rsync skips anyway (--filter=:- .gitignore) and which would take
+# minutes to walk if the permission fix recursed into them.
+_CHMOD_SKIP_DIRS = "checkpoints data wandb .venv __pycache__ logs"
+
 
 def sync_code(
     local_dir: str | Path,
     tpu_name: str,
-    zone: str,
-    remote_dir: str,
-    project: str,
+    config: PodConfig,
+    layout: RemoteLayout,
     *,
-    workers: "Sequence[int] | None" = None,
     dry_run: bool = False,
+    remote_dir: str | None = None,
 ) -> None:
-    """Sync code to a TPU.
+    """Sync code to a TPU, into ``remote_dir`` or the layout's working directory.
 
-    With shared NFS one worker suffices, since every worker sees the same filesystem.
-    On a local-disk pod each worker needs its own copy, so pass every worker index;
-    they run concurrently because doing eight serially costs ~20 minutes.
+    With shared NFS one worker suffices, since every worker sees the same filesystem. On a
+    local-disk pod each worker needs its own copy, so they run concurrently — doing eight
+    serially costs ~20 minutes.
     """
-    targets = list(workers) if workers is not None else [0]
+    targets = layout.sync_workers if layout.sync_workers is not None else [0]
     if len(targets) == 1:
         sync_code_to_worker(
-            local_dir, tpu_name, zone, remote_dir, project, worker=targets[0], dry_run=dry_run
+            local_dir, tpu_name, config, layout, worker = targets[0], dry_run = dry_run, remote_dir = remote_dir
         )
         return
 
@@ -41,7 +50,13 @@ def sync_code(
         futures = {
             pool.submit(
                 sync_code_to_worker,
-                local_dir, tpu_name, zone, remote_dir, project, worker=w, dry_run=dry_run,
+                local_dir,
+                tpu_name,
+                config,
+                layout,
+                worker = w,
+                dry_run = dry_run,
+                remote_dir = remote_dir,
             ): w
             for w in targets
         }
@@ -56,85 +71,74 @@ def sync_code(
 def sync_code_to_worker(
     local_dir: str | Path,
     tpu_name: str,
-    zone: str,
-    remote_dir: str,
-    project: str,
+    config: PodConfig,
+    layout: RemoteLayout,
     *,
     worker: int = 0,
     dry_run: bool = False,
+    remote_dir: str | None = None,
 ) -> None:
-    """Sync code to TPU using rsync over gcloud SSH.
+    """Sync code to one worker using rsync over gcloud SSH, respecting .gitignore.
 
-    Uses rsync with gcloud as the SSH transport for efficient incremental sync.
-    Respects .gitignore for exclusions.
-
-    Args:
-        local_dir: Local code directory
-        tpu_name: TPU VM name
-        zone: GCP zone
-        remote_dir: Remote directory to sync to
-        project: GCP project ID
-        dry_run: If True, show what would be transferred without actually syncing
+    ``remote_dir`` defaults to the layout's working directory.
     """
     local_dir = Path(local_dir)
+    remote_dir = remote_dir or layout.working_dir
 
-    # Ensure remote directory exists
     logger.info("Ensuring remote directory exists...")
-    ssh_command(
-        tpu_name,
-        zone,
-        f"mkdir -p {remote_dir}",
-        project=project,
-        worker=str(worker),
+    ssh_command(tpu_name, config.zone, f"mkdir -p {remote_dir}", project=config.project, worker=str(worker))
+
+    # Make every directory rsync will write into world-writable first. The uid this login
+    # maps to differs per worker and per filer, so a tree synced by one pod's worker is
+    # routinely unwritable by the next pod's — rsync then fails to stat/mkdir inside it and
+    # the launcher aborts. Enumerating code directories was worse: anything not on the list
+    # broke on the first uid change.
+    logger.info("Fixing file permissions on the sync target...")
+    chmod_cmd = " ; ".join(
+        [
+            f"sudo chmod 777 {remote_dir} 2>/dev/null || true",
+            # Top-level files (pyproject.toml, uv.lock, ...): rsync writes via a temp file in
+            # the parent, so the parent being 777 is what matters, but open the files too.
+            f"sudo find {remote_dir} -maxdepth 1 -type f -exec chmod 666 {{}} + 2>/dev/null || true",
+            f"for d in $(ls -A {remote_dir} 2>/dev/null); do "
+            f'  case " {_CHMOD_SKIP_DIRS} " in *" $d "*) ;; '
+            f"*) [ -d {remote_dir}/$d ] && sudo chmod -R 777 {remote_dir}/$d 2>/dev/null;; esac; "
+            "done; true",
+        ]
     )
+    ssh_command(tpu_name, config.zone, chmod_cmd, project=config.project, worker=str(worker))
 
-    # Fix permissions only on code directories (not checkpoints/datasets which are huge).
-    # This handles files owned by other users and ensures binaries are executable.
-    logger.info("Fixing file permissions on code directories...")
-    code_dirs = ["src", "scripts", "packages", "examples", ".agent"]
-    chmod_parts = [f"sudo chmod -R 777 {remote_dir}/{d} 2>/dev/null || true" for d in code_dirs]
-    # Also make the repo root dir + its top-level files writable. rsync writes each
-    # file through a temp file in the target directory, so a root dir owned by a
-    # different user blocks updates to root-level files (.gitignore, pyproject.toml,
-    # uv.lock, ...). -maxdepth 1 keeps this off the huge gitignored data/ and
-    # checkpoints/ dirs.
-    chmod_parts.append(f"sudo chmod 777 {remote_dir} 2>/dev/null || true")
-    chmod_parts.append(f"sudo find {remote_dir} -maxdepth 1 -type f -exec chmod 666 {{}} + 2>/dev/null || true")
-    chmod_cmd = " ; ".join(chmod_parts)
-    ssh_command(
-        tpu_name,
-        zone,
-        chmod_cmd,
-        project=project,
-        worker=str(worker),
+    ssh_cmd = (
+        f"gcloud compute tpus tpu-vm ssh {_apply_ssh_user(tpu_name)} "
+        f"--zone={config.zone} --project={config.project} --worker={worker} --"
     )
-
-    # Build rsync command with gcloud as SSH transport
-    ssh_cmd = f"gcloud compute tpus tpu-vm ssh {_apply_ssh_user(tpu_name)} --zone={zone} --project={project} --worker={worker} --"
-
+    # No -t: preserving mtimes calls utime() on the destination, which requires
+    # *ownership*, not write permission. Per-worker uid mappings mean a file synced
+    # by an earlier pod is routinely owned by a different uid on this one, so the
+    # copy succeeds and then rsync exits 23 ("some files/attrs were not
+    # transferred") purely over timestamps. --omit-dir-times covered directories
+    # only. Without mtimes, --checksum is what keeps the transfer incremental.
     rsync_args = [
         "rsync",
-        "-rltvz",  # recursive, links, times, verbose, compress (no perms/owner/group)
-        "--progress",  # show progress for each file
-        "--omit-dir-times",  # avoid "failed to set times" errors on NFS
-        "--filter=:- .gitignore",  # respect .gitignore files
-        "--exclude=.git",  # always exclude .git
-        "--exclude=.venv",  # always exclude virtualenv
-        "--exclude=__pycache__",  # always exclude pycache
-        "--exclude=*.pyc",  # always exclude compiled python
-        "--exclude=wandb",  # always exclude wandb logs
-        "--exclude=.DS_Store",  # macOS metadata
-        "--exclude=._*",  # macOS resource forks
-        "--exclude=third_party/aloha",  # large third-party dir
-        "--exclude=third_party/libero",  # large third-party dir
-        "--exclude=.claude",  # local agent config; not needed on TPU and has permission issues on NFS
+        "-rlvz",  # recursive, links, verbose, compress (no times/perms/owner/group)
+        "--checksum",
+        "--progress",
+        "--omit-dir-times",
+        "--filter=:- .gitignore",
+        "--exclude=.git",
+        "--exclude=.venv",
+        "--exclude=__pycache__",
+        "--exclude=*.pyc",
+        "--exclude=wandb",
+        "--exclude=.DS_Store",
+        "--exclude=._*",
+        "--exclude=.claude",  # local agent config; has permission issues on NFS
         "--exclude=logs",  # local debug logs; TPU-side copies often have stale uid/gid
         "-e",
-        ssh_cmd,  # use gcloud SSH as transport
-        f"{local_dir}/",  # trailing slash = contents
-        f":{remote_dir}",  # remote destination
+        ssh_cmd,
+        f"{local_dir}/",
+        f":{remote_dir}",
     ]
-
     if dry_run:
         rsync_args.insert(1, "-n")
 
@@ -143,52 +147,72 @@ def sync_code_to_worker(
     logger.info("Code sync complete")
 
 
-def uv_location(nfs_mount_path: str | None, nfs_user: str = "") -> tuple[str, str]:
-    """Where a pod's uv environment lives, and which workers must build it.
+def sync_extra_dir(local_dir: str | Path, tpu_name: str, config: PodConfig, layout: RemoteLayout) -> str:
+    """Sync another local checkout next to the working directory, under its own name.
 
-    The single source of truth for this decision: a shared filesystem means one environment
-    built once, no filesystem means one per worker in its own home. Everything that installs
-    or inspects the environment resolves it here so the two can never disagree.
+    For a job that imports a second repository, such as a library installed in editable
+    mode by ``--install-command`` or ``--setup-command``. It takes the same path as the main
+    code, so it lands on one worker with a shared filer and on every worker without one.
+    Returns the remote directory.
     """
-    if nfs_mount_path:
-        root = f"{nfs_mount_path}/{nfs_user}/uv" if nfs_user else f"{nfs_mount_path}/uv"
-        return root, "0"
-    # No shared filesystem: every worker builds its own environment in its own home,
-    # which also sidesteps the per-worker uid mismatch that breaks chmod on NFS.
-    return "$HOME/uv", "all"
+    local_dir = Path(local_dir).expanduser()
+    if not local_dir.is_dir():
+        raise FileNotFoundError(f"Extra sync directory does not exist: {local_dir}")
+    remote_dir = layout.sibling_dir(local_dir.name)
+    sync_code(local_dir, tpu_name, config, layout, remote_dir = remote_dir)
+    return remote_dir
 
 
-def uv_environment_ready(
-    tpu_name: str,
-    zone: str,
-    project: str,
-    *,
-    nfs_mount_path: str | None,
-    nfs_user: str = "",
-) -> bool:
+def run_setup_command(tpu_name: str, config: PodConfig, layout: RemoteLayout, command: str) -> None:
+    """Run an operator-supplied command in the working directory with the venv active.
+
+    Runs on every launch, after code sync and the environment, so whatever it does (an
+    editable install of a synced extra directory, a cache warm-up) is redone on a fresh pod.
+    Once on a shared filer, on every worker without one.
+    """
+    logger.info("Running setup command on %s (worker=%s): %s", tpu_name, layout.shared_workers, command)
+    ssh_command(
+        tpu_name,
+        config.zone,
+        (
+            f"source {layout.venv}/bin/activate && "
+            f'export PATH="{layout.uv_root}/bin:$PATH" && '
+            f'export UV_PROJECT_ENVIRONMENT="{layout.venv}" && '
+            f'export VIRTUAL_ENV="{layout.venv}" && '
+            f"cd {layout.working_dir} && "
+            f"{command}"
+        ),
+        project = config.project,
+        worker = layout.shared_workers,
+    )
+
+
+def uv_environment_ready(tpu_name: str, config: PodConfig, layout: RemoteLayout) -> bool:
     """Whether the uv binary and the project venv are both already in place."""
-    uv_root, worker = uv_location(nfs_mount_path, nfs_user)
     result = ssh_command(
         tpu_name,
-        zone,
-        f"test -x {uv_root}/bin/uv && test -f {uv_root}/vla/bin/activate",
-        project=project,
-        worker=worker,
+        config.zone,
+        f"test -x {layout.uv_root}/bin/uv && test -f {layout.venv}/bin/activate",
+        project=config.project,
+        worker=layout.shared_workers,
         check=False,
         timeout=180,
     )
     return result.returncode == 0
 
 
+# Builds the project environment from the synced checkout. Overridable per launch with
+# --install-command, for a project that needs extras, groups or a second install step.
+DEFAULT_INSTALL_COMMAND = "uv sync"
+
+
 def ensure_uv_environment(
     tpu_name: str,
-    zone: str,
-    remote_dir: str,
-    project: str,
+    config: PodConfig,
+    layout: RemoteLayout,
     *,
-    nfs_mount_path: str | None,
-    nfs_user: str = "",
     force: bool = False,
+    install_command: str = DEFAULT_INSTALL_COMMAND,
 ) -> None:
     """Provision the uv environment if it is not already there.
 
@@ -197,148 +221,145 @@ def ensure_uv_environment(
     at the first command that needed either. Presence is therefore what decides whether to
     build, and the build itself is the same work in both cases — only its location differs.
     """
-    if not force and uv_environment_ready(tpu_name, zone, project, nfs_mount_path=nfs_mount_path, nfs_user=nfs_user):
+    if not force and uv_environment_ready(tpu_name, config, layout):
         logger.info("uv environment already present on %s", tpu_name)
         return
-    install_uv(tpu_name, zone, project, nfs_mount_path=nfs_mount_path, nfs_user=nfs_user)
-    install_deps(tpu_name, zone, remote_dir, project, nfs_mount_path, nfs_user=nfs_user)
+    install_uv(tpu_name, config, layout)
+    install_deps(tpu_name, config, layout, install_command = install_command)
+
+
+def install_uv(tpu_name: str, config: PodConfig, layout: RemoteLayout) -> None:
+    """Install uv where this pod's environment lives."""
+    logger.info("Installing uv at %s on TPU %s (worker=%s)", layout.uv_root, tpu_name, layout.shared_workers)
+    ssh_command(
+        tpu_name,
+        config.zone,
+        (
+            f"mkdir -p {layout.uv_root}/bin {layout.uv_root}/cache && "
+            f"test -x {layout.uv_root}/bin/uv || curl -LsSf https://astral.sh/uv/install.sh | "
+            f"UV_INSTALL_DIR={layout.uv_root}/bin sh"
+        ),
+        project=config.project,
+        worker=layout.shared_workers,
+    )
 
 
 def install_deps(
-    tpu_name: str,
-    zone: str,
-    remote_dir: str,
-    project: str,
-    nfs_mount_path: str | None = None,
-    nfs_user: str = "",
+    tpu_name: str, config: PodConfig, layout: RemoteLayout, *, install_command: str = DEFAULT_INSTALL_COMMAND
 ) -> None:
-    """Install Python dependencies on TPU using uv.
+    """Install Python dependencies on TPU by running ``install_command`` in the working dir.
 
-    Args:
-        tpu_name: TPU VM name
-        zone: GCP zone
-        remote_dir: Remote directory containing pyproject.toml
-        project: GCP project ID
-        nfs_mount_path: NFS mount path (e.g. /nfs/aidm_nfs)
-        nfs_user: Owner directory on the NFS mount
+    It runs with uv on PATH and the layout's venv as the project environment, so a plain
+    ``uv sync`` builds exactly the environment the job will activate.
+
+    ``umask 000`` because on a shared-NFS pod the uv cache outlives the pod that created it,
+    and uids are not stable across pods -- the same user is a different uid on every worker
+    of every pod. Under the default umask 002 uv creates its cache directories 775 owned by
+    whichever uid happened to populate them first, and the next pod's uid then cannot write
+    them: ``failed to open file .../cache/sdists-v9/.git: Permission denied``. World-writable
+    is what makes the cache genuinely shared rather than owned by its first writer.
     """
     logger.info("Installing dependencies on TPU %s", tpu_name)
-    uv_root, worker = uv_location(nfs_mount_path, nfs_user)
-
     ssh_command(
         tpu_name,
-        zone,
+        config.zone,
         (
-            f'export PATH="{uv_root}/bin:$PATH" && '
-            f'export UV_CACHE_DIR="{uv_root}/cache" && '
-            f'export UV_PROJECT_ENVIRONMENT="{uv_root}/vla" && '
+            "umask 000 && "
+            f'export PATH="{layout.uv_root}/bin:$PATH" && '
+            f'export UV_CACHE_DIR="{layout.uv_root}/cache" && '
+            f'export UV_PROJECT_ENVIRONMENT="{layout.venv}" && '
             # uv pip install ignores UV_PROJECT_ENVIRONMENT unless VIRTUAL_ENV is set too.
-            f'export VIRTUAL_ENV="{uv_root}/vla" && '
-            f"cd {remote_dir} && "
-            "GIT_LFS_SKIP_SMUDGE=1 uv sync --extra tpu --group rlds && "
-            "GIT_LFS_SKIP_SMUDGE=1 uv pip install -e ."
+            f'export VIRTUAL_ENV="{layout.venv}" && '
+            f"cd {layout.working_dir} && "
+            f"GIT_LFS_SKIP_SMUDGE=1 {install_command}"
         ),
-        project=project,
-        worker=worker,
+        project=config.project,
+        worker=layout.shared_workers,
     )
     logger.info("Dependency installation complete")
 
 
-def install_uv(
-    tpu_name: str,
-    zone: str,
-    project: str,
-    *,
-    nfs_mount_path: str | None = None,
-    nfs_user: str = "",
-) -> None:
-    """Install uv where this pod's environment lives.
+def stage_file(tpu_name: str, config: PodConfig, source_uri: str, destination: str) -> None:
+    """Copy one GCS object into every worker's own filesystem, unless it is already there.
 
-    On a local-disk pod that is each worker's own home; on a shared filesystem it is the one
-    location every worker reads. The install itself is identical either way.
+    Each worker needs its own copy of a large read-only asset, such as model weights, when
+    the job reads it from a local path. A real file the worker owns is also the only reliable
+    form: symlinks out to shared storage break callers that resolve paths, and a shared cache
+    root fails to chmod when uid mappings differ per worker.
+
+    Idempotent — it skips when the file is already present — so it runs on every launch
+    rather than only when the pod looks unprepared. Gating it behind a setup check meant a
+    reused pod never had the file staged at all.
     """
-    uv_root, worker = uv_location(nfs_mount_path, nfs_user)
-    logger.info("Installing uv at %s on TPU %s (worker=%s)", uv_root, tpu_name, worker)
+    logger.info("Staging %s to %s on every worker of %s", source_uri, destination, tpu_name)
     ssh_command(
         tpu_name,
-        zone,
-        (
-            f"mkdir -p {uv_root}/bin {uv_root}/cache && "
-            f"test -x {uv_root}/bin/uv || curl -LsSf https://astral.sh/uv/install.sh | "
-            f"UV_INSTALL_DIR={uv_root}/bin sh"
-        ),
-        project=project,
-        worker=worker,
+        config.zone,
+        f'mkdir -p "$(dirname {destination})" && test -s {destination} || gcloud storage cp {source_uri} {destination}',
+        project = config.project,
+        worker = "all",
     )
 
 
-def stage_file(tpu_name: str, zone: str, project: str, spec: str) -> None:
-    """Copy one ``gs://uri=~/destination`` asset into every worker's own filesystem.
+def prefill_dir_script(source_uri: str, target_dir: str) -> str:
+    """Shell that replaces ``target_dir`` with the single directory packed in ``source_uri``.
 
-    Without shared storage each worker needs its own copy of any large read-only asset.
-    A real file the worker owns is also the only reliable form: symlinks out to shared
-    storage break callers that resolve paths, and a shared cache root fails to chmod when
-    uid mappings differ per worker.
+    The old directory is removed rather than merged into: whatever an earlier attempt left
+    can hold files the tarball does not, and a difference between hosts is exactly what a
+    prefill exists to prevent. ``target_dir`` is double-quoted so a localized ``$HOME/...``
+    path still expands.
     """
-    uri, separator, destination = spec.partition("=")
-    if not separator or not uri.startswith("gs://") or not destination:
-        raise ValueError(f"Expected 'gs://uri=~/destination', got {spec!r}")
-    logger.info("Staging %s to %s on every worker of %s", uri, destination, tpu_name)
-    ssh_command(
-        tpu_name,
-        zone,
-        f'mkdir -p "$(dirname {destination})" && test -s {destination} || '
-        f"gcloud storage cp {uri} {destination}",
-        project=project,
-        worker="all",
+    return (
+        "set -e; tmp=$(mktemp -d); "
+        f"gcloud storage cp -q {source_uri} $tmp/prefill.tgz; "
+        "top=$(tar tzf $tmp/prefill.tgz | head -1 | cut -d/ -f1); "
+        "tar xzf $tmp/prefill.tgz -C $tmp; "
+        f'rm -rf "{target_dir}"; mkdir -p "$(dirname "{target_dir}")"; '
+        f'mv "$tmp/$top" "{target_dir}"; rm -rf $tmp; '
+        f'echo "PREFILLED $(hostname) $(ls -A "{target_dir}" | wc -l)"'
     )
 
 
-def sync_wandb_credentials(
-    tpu_name: str,
-    zone: str,
-    project: str,
-    local_netrc_path: str = "~/.netrc",
-) -> None:
-    """Sync wandb credentials from local machine to TPU.
+def prefill_dir(tpu_name: str, config: PodConfig, layout: RemoteLayout, source_uri: str, target_dir: str) -> None:
+    """Give every worker the same complete copy of a directory before the job starts.
 
-    Copies the ~/.netrc file which contains wandb API key.
-    On multi-host TPUs, syncs to ALL workers since any worker might be the
-    primary JAX process that initializes wandb.
-
-    Args:
-        tpu_name: TPU VM name
-        zone: GCP zone
-        project: GCP project ID
-        local_netrc_path: Path to local netrc file
+    A directory on the shared filer is filled once, from worker 0; any other path is
+    per-worker and is filled on every worker.
     """
-    import os
-    from pathlib import Path
+    workers = "0" if layout.is_on_shared_filer(target_dir) else "all"
+    logger.info("Pre-filling %s from %s on worker(s) %s of %s", target_dir, source_uri, workers, tpu_name)
+    ssh_command(
+        tpu_name,
+        config.zone,
+        prefill_dir_script(source_uri, target_dir),
+        project = config.project,
+        worker = workers,
+    )
 
-    netrc_path = Path(os.path.expanduser(local_netrc_path))
+
+def sync_wandb_credentials(tpu_name: str, config: PodConfig, local_netrc_path: str = "~/.netrc") -> None:
+    """Copy the local ~/.netrc, which holds the wandb API key, to every worker.
+
+    All workers rather than one: any of them might be the primary JAX process that
+    initializes wandb.
+    """
+    netrc_path = Path(local_netrc_path).expanduser()
     if not netrc_path.exists():
         logger.warning("No ~/.netrc found, skipping wandb credentials sync")
         return
 
     netrc_content = netrc_path.read_text()
-
-    # Check if wandb credentials exist
     if "api.wandb.ai" not in netrc_content:
         logger.warning("No wandb credentials in ~/.netrc, skipping sync")
         return
 
     logger.info("Syncing wandb credentials to TPU %s (all workers)", tpu_name)
-
-    # Write netrc content to TPU (escape for shell)
-    # Use worker="all" because on multi-host TPUs, any worker might be the
-    # primary JAX process (process index 0) that initializes wandb.
     escaped_content = netrc_content.replace("'", "'\\''")
     ssh_command(
         tpu_name,
-        zone,
+        config.zone,
         f"echo '{escaped_content}' > ~/.netrc && chmod 600 ~/.netrc",
-        project=project,
+        project=config.project,
         worker="all",
     )
-
     logger.info("Wandb credentials synced to all workers")

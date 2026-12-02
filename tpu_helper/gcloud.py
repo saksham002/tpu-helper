@@ -1,23 +1,30 @@
-"""Low-level gcloud command wrappers for TPU operations."""
+"""Low-level gcloud command wrappers.
+
+Every external call in this package funnels through :func:`run_gcloud`, which is what
+makes retry policy, timeout policy and credential-expiry detection single-sourced — and
+what makes the layers above it testable by substituting one function.
+"""
 
 import json
 import logging
 import os
-from pathlib import Path
 import subprocess
 import time
 
+from tpu_helper.slack import SlackNotifier
+
 logger = logging.getLogger(__name__)
 
+# GCP project holding the TPUs, quota and buckets. Deployment-specific, so read from the
+# environment rather than baked in.
 DEFAULT_PROJECT = os.environ.get("TPU_HELPER_PROJECT", "")
 
 
 def _apply_ssh_user(tpu_name: str) -> str:
     """Prefix `<user>@` to tpu_name when TPU_HELPER_SSH_USER is set.
 
-    Lets you launch from a machine whose local Linux user differs from the
-    user the TPU NFS dir is owned by (e.g. lab-PC `huzheyuan` -> NFS owned by
-    `jeffyu`). Requires OS Login on the GCP project to allow that mapping.
+    Lets you launch from a machine whose local user differs from the user the pod's files
+    are owned by. Requires OS Login on the GCP project to allow that mapping.
     """
     user = os.environ.get("TPU_HELPER_SSH_USER")
     return f"{user}@{tpu_name}" if user else tpu_name
@@ -71,9 +78,9 @@ def alert_on_auth_failure(stderr: str | None, *, context: str = "") -> bool:
         f"It cannot continue until you re-authenticate: {reauth_command}"
     )
     try:
-        # Imported here so the notifier's dependencies are only needed when an alert fires.
-        from tpu_helper.slack import SlackNotifier
-
+        # In-process rather than shelling out to a helper script that may not exist on the
+        # launcher host, whose failure would be swallowed: the one alert that always needs a
+        # human must use the same mechanism and credentials as every other notification.
         SlackNotifier().send(message)
     except Exception as e:
         logger.warning("Could not send auth-failure Slack alert: %s", e)
@@ -145,6 +152,7 @@ def run_gcloud(
     timeout: float | None = DEFAULT_GCLOUD_TIMEOUT_SECONDS,
     retries: int = 3,
     retry_delay: float = 10.0,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a gcloud command, retrying failures that are transient.
 
@@ -159,8 +167,12 @@ def run_gcloud(
     Args:
         retries: Extra attempts after the first for a transient failure. 0 disables.
         retry_delay: Seconds between attempts, growing linearly with attempt number.
+        env: Extra environment for the subprocess, merged over the parent's. gcloud reads
+            its properties from CLOUDSDK_* variables, which is the only way to set them
+            per-call rather than for the whole machine.
     """
     cmd = ["gcloud", "--project", project, *args]
+    subprocess_env = {**os.environ, **env} if env else None
     logger.debug("Running: %s", " ".join(cmd))
     label = " ".join(args[:3])
 
@@ -173,6 +185,7 @@ def run_gcloud(
                 capture_output=capture_output,
                 timeout=timeout,
                 text=True,
+                env=subprocess_env,
             )
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -245,27 +258,6 @@ def list_queued_resources(
     result = run_gcloud(args, project=project)
     if not result.stdout.strip():
         return []
-    return json.loads(result.stdout)
-
-
-def describe_tpu(name: str, zone: str, project: str = DEFAULT_PROJECT) -> dict | None:
-    """Get TPU VM details.
-
-    Args:
-        name: TPU VM name
-        zone: GCP zone
-        project: GCP project ID
-
-    Returns:
-        TPU VM dictionary, or None if not found
-    """
-    result = run_gcloud(
-        ["compute", "tpus", "tpu-vm", "describe", name, "--zone", zone, "--format=json"],
-        project=project,
-        check=False,
-    )
-    if result.returncode != 0:
-        return None
     return json.loads(result.stdout)
 
 
@@ -397,62 +389,6 @@ def delete_tpu_vm(name: str, zone: str, project: str = DEFAULT_PROJECT) -> subpr
     )
 
 
-def ssh_with_retries(
-    tpu_name: str,
-    zone: str,
-    command: str,
-    *,
-    project: str = DEFAULT_PROJECT,
-    worker: str = "all",
-    attempts: int = 6,
-    delay: float = 20.0,
-    timeout: float | None = 600,
-) -> subprocess.CompletedProcess[str]:
-    """Run an ssh command, retrying while the pod converges.
-
-    A pod reporting READY does not mean every worker accepts ssh yet; convergence takes
-    tens of seconds to minutes after creation. ``--worker=all`` is all-or-nothing — gcloud
-    exits non-zero if any single worker fails — so one lagging worker out of eight fails a
-    call that would succeed moments later. Every setup-phase command is therefore retried
-    rather than treated as fatal on first attempt.
-
-    Each attempt is individually timeout-capped, so retrying can never turn into a hang.
-    """
-    last: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            last = ssh_command(
-                tpu_name,
-                zone,
-                command,
-                project=project,
-                worker=worker,
-                check=False,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as e:
-            logger.warning("ssh to %s timed out (attempt %d/%d)", tpu_name, attempt, attempts)
-            last = subprocess.CompletedProcess(e.cmd, 124, "", "timeout")
-        if last.returncode == 0:
-            if attempt > 1:
-                logger.info("ssh to %s succeeded on attempt %d", tpu_name, attempt)
-            return last
-        if attempt < attempts:
-            logger.info(
-                "ssh to %s failed (rc=%s, attempt %d/%d); workers may still be coming up, retrying in %.0fs",
-                tpu_name,
-                last.returncode,
-                attempt,
-                attempts,
-                delay,
-            )
-            time.sleep(delay)
-    raise RuntimeError(
-        f"ssh to {tpu_name} in {zone} failed {attempts} times (last rc={last.returncode if last else '?'}): "
-        f"{(last.stderr or '')[:300] if last else ''}"
-    )
-
-
 def get_tpu_state_and_health(tpu_name: str, zone: str, project: str) -> tuple[str | None, str | None]:
     """Return ``(state, health)`` for a TPU, or ``(None, None)`` if it cannot be determined.
 
@@ -541,79 +477,3 @@ def ssh_command(
 
     # The pod is still there, so the failure is worth the usual retries.
     return run_gcloud(args, project=project, check=check, timeout=timeout)
-
-
-def scp_to_tpu(
-    local_path: str | Path,
-    tpu_name: str,
-    remote_path: str,
-    zone: str,
-    *,
-    project: str = DEFAULT_PROJECT,
-    worker: str = "0",
-) -> subprocess.CompletedProcess[str]:
-    """Copy a file to a TPU.
-
-    Args:
-        local_path: Local file path
-        tpu_name: TPU VM name
-        remote_path: Remote destination path
-        zone: GCP zone
-        project: GCP project ID
-        worker: Worker to copy to (default "0" for shared NFS)
-
-    Returns:
-        CompletedProcess result
-    """
-    return run_gcloud(
-        [
-            "compute",
-            "tpus",
-            "tpu-vm",
-            "scp",
-            str(local_path),
-            f"{_apply_ssh_user(tpu_name)}:{remote_path}",
-            "--zone",
-            zone,
-            f"--worker={worker}",
-        ],
-        project=project,
-    )
-
-
-def scp_from_tpu(
-    tpu_name: str,
-    remote_path: str,
-    local_path: str | Path,
-    zone: str,
-    *,
-    project: str = DEFAULT_PROJECT,
-    worker: str = "0",
-) -> subprocess.CompletedProcess[str]:
-    """Copy a file from a TPU.
-
-    Args:
-        tpu_name: TPU VM name
-        remote_path: Remote file path
-        local_path: Local destination path
-        zone: GCP zone
-        project: GCP project ID
-        worker: Worker to copy from
-
-    Returns:
-        CompletedProcess result
-    """
-    return run_gcloud(
-        [
-            "compute",
-            "tpus",
-            "tpu-vm",
-            "scp",
-            f"{_apply_ssh_user(tpu_name)}:{remote_path}",
-            str(local_path),
-            "--zone",
-            zone,
-            f"--worker={worker}",
-        ],
-        project=project,
-    )
